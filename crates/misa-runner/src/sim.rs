@@ -1336,7 +1336,7 @@ pub fn run(cfg: &AppConfig, cli: &Cli) -> Result<(), String> {
             .map(|&i| {
                 format!(
                     "{} {:.1} ({:.2} s)  ",
-                    misa_hal::joint::JOINT_NAMES[i / 3][i % 3].trim_end_matches("_joint"),
+                    misa_hal::joint::joint_names()[i / 3][i % 3].trim_end_matches("_joint"),
                     tgt_rate_max[i],
                     tgt_rate_at[i]
                 )
@@ -1353,7 +1353,7 @@ pub fn run(cfg: &AppConfig, cli: &Cli) -> Result<(), String> {
             .map(|&i| {
                 format!(
                     "{} {:.1} ({:.2} s)  ",
-                    misa_hal::joint::JOINT_NAMES[i / 3][i % 3].trim_end_matches("_joint"),
+                    misa_hal::joint::joint_names()[i / 3][i % 3].trim_end_matches("_joint"),
                     tau_step_max[i],
                     tau_step_at[i]
                 )
@@ -1448,7 +1448,7 @@ pub fn run(cfg: &AppConfig, cli: &Cli) -> Result<(), String> {
     }
     if track_n > 0 {
         println!("\n追従誤差（歩容中 {track_n} 周期の平均 / 最大） [rad]");
-        for (leg, names) in misa_hal::joint::JOINT_NAMES.iter().enumerate() {
+        for (leg, names) in misa_hal::joint::joint_names().iter().enumerate() {
             let mut line = String::new();
             for (k, jn) in names.iter().enumerate() {
                 let i = leg * 3 + k;

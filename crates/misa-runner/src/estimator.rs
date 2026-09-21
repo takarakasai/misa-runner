@@ -155,7 +155,7 @@ impl BodyEstimator {
         let mut leg_q_idx = [[0usize; 3]; 4];
         let mut leg_v_idx = [[0usize; 3]; 4];
         let mut leg_dynamics = [[(0.0, 0.0, 0.0); 3]; 4];
-        for (leg, names) in misa_hal::joint::JOINT_NAMES.iter().enumerate() {
+        for (leg, names) in misa_hal::joint::joint_names().iter().enumerate() {
             for (k, name) in names.iter().enumerate() {
                 if let Some(&mi) = by_name.get(name) {
                     leg_q_idx[leg][k] = robot.model.q_idx[mi];

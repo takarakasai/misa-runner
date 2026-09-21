@@ -1028,7 +1028,7 @@ impl Controller {
         let h_rest = h_body;
         let h_ref = self.commanded_height_m();
         let kin_ref = self.robot.stance_kinematics_at_height(g, h_ref);
-        let names = misa_hal::joint::JOINT_NAMES;
+        let names = *misa_hal::joint::joint_names();
         let floor = -h_rest;
         let z_float = floor + g.knee_flip_foot_lift_m;
         let mut out = [nalgebra::Vector3::zeros(); 4];
@@ -1071,7 +1071,7 @@ impl Controller {
             }
             out[slot] = best
                 .map(|(d, _)| d)
-                .ok_or_else(|| format!("{} は足先をどこへずらしても胴体 {h_rest:.3} m で膝{}に置けない", names[slot][0].trim_end_matches("_hip_joint"), if forward { "前" } else { "後ろ" }))?;
+                .ok_or_else(|| format!("{} は足先をどこへずらしても胴体 {h_rest:.3} m で膝{}に置けない", misa_hal::joint::LegSlot::ALL[slot].prefix(), if forward { "前" } else { "後ろ" }))?;
         }
         Ok(out)
     }
@@ -1302,8 +1302,8 @@ impl Controller {
         let h_ref = self.commanded_height_m();
         let kin_ref = self.robot.stance_kinematics_at_height(g, h_ref);
         let signs = self.robot.signs;
-        let names = misa_hal::joint::JOINT_NAMES;
-        let leg_name = |slot: usize| names[slot][0].trim_end_matches("_hip_joint");
+        let names = *misa_hal::joint::joint_names();
+        let leg_name = |slot: usize| misa_hal::joint::LegSlot::ALL[slot].prefix();
 
         // IK（胴体座標の足先 → モデル座標の関節角）。
         let ik = |slot: usize, foot: nalgebra::Vector3<f64>, forward: bool| -> Result<[f64; 3], String> {

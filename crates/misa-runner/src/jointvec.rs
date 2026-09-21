@@ -5,7 +5,7 @@
 //! [`misa_hal::joint::JOINT_NAMES`]（FL, FR, RL, RR × hip, thigh, calf）
 //! の後ろに腕を足したもの。
 
-use misa_hal::joint::{LegSlot, ARM_JOINT_NAME, JOINT_NAMES};
+use misa_hal::joint::{joint_names, LegSlot, ARM_JOINT_NAME};
 
 /// 脚 12 軸 + 腕 1 軸。
 pub const DOF: usize = 13;
@@ -97,7 +97,7 @@ impl JointVec {
         LegSlot::ALL
             .into_iter()
             .flat_map(move |leg| {
-                (0..3).map(move |k| (JOINT_NAMES[leg.index()][k], self.legs[leg.index()][k]))
+                (0..3).map(move |k| (joint_names()[leg.index()][k], self.legs[leg.index()][k]))
             })
             .chain(std::iter::once((ARM_JOINT_NAME, self.arm)))
     }

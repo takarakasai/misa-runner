@@ -335,7 +335,7 @@ impl WbcLayer {
 
         let mut leg_v_idx = [[0usize; 3]; 4];
         let mut leg_q_idx = [[0usize; 3]; 4];
-        for (leg, names) in misa_hal::joint::JOINT_NAMES.iter().enumerate() {
+        for (leg, names) in misa_hal::joint::joint_names().iter().enumerate() {
             for (k, name) in names.iter().enumerate() {
                 let mi = *by_name
                     .get(name)
@@ -1954,7 +1954,7 @@ mod tests {
             contact_weighted: false,
             dt: 0.005,
         });
-        for (leg, names) in misa_hal::joint::JOINT_NAMES.iter().enumerate() {
+        for (leg, names) in misa_hal::joint::joint_names().iter().enumerate() {
             for (k, name) in names.iter().enumerate() {
                 let limit = r.effort_limits.get(*name).copied().unwrap_or(f64::INFINITY);
                 let tau = plan.legs[leg][k].torque_nm;
