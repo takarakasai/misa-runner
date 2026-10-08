@@ -86,7 +86,7 @@ pub fn run(cfg: &AppConfig, cli: &Cli) -> Result<(), String> {
             step_length_m: cli.f64("step-length"),
             duty_factor: cli.f64("duty"),
         }
-        .clamped(),
+        .clamped_to(cfg.gait.tune_cycle_max_s()),
         ..Intent::default()
     };
 

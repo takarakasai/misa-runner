@@ -139,9 +139,18 @@ impl GaitTune {
 
     /// 範囲へ丸める。**上書きしていない項目は上書きしていないまま。**
     pub fn clamped(self) -> Self {
+        self.clamped_to(Self::CYCLE_S.1)
+    }
+
+    /// [`Self::clamped`] の、周期の上限だけを替えたもの。
+    ///
+    /// **ゆっくり歩かせたい機体はプロファイルで上限を上げる**（`gait.max_cycle_s`、
+    /// または 2 s より長い基準の周期）。上限は [`Self::CYCLE_S`] の 2 s より下げない
+    /// — 下げると、いまの操縦の刻みで届いていた値が届かなくなる。
+    pub fn clamped_to(self, cycle_max_s: f64) -> Self {
         let c = |v: Option<f64>, (lo, hi): (f64, f64)| v.map(|x| x.clamp(lo, hi));
         Self {
-            cycle_period_s: c(self.cycle_period_s, Self::CYCLE_S),
+            cycle_period_s: c(self.cycle_period_s, (Self::CYCLE_S.0, cycle_max_s.max(Self::CYCLE_S.1))),
             swing_height_m: c(self.swing_height_m, Self::SWING_M),
             step_length_m: c(self.step_length_m, Self::STEP_M),
             duty_factor: c(self.duty_factor, Self::DUTY),

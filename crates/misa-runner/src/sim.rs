@@ -154,7 +154,7 @@ pub fn run(cfg: &AppConfig, cli: &Cli) -> Result<(), String> {
         step_length_m: cli.f64("step-length"),
         duty_factor: cli.f64("duty"),
     }
-    .clamped();
+    .clamped_to(cfg.gait.tune_cycle_max_s());
     // **途中で替える。** 歩きながら替えても跳ねないかを見るため。
     let tune_at = cli.f64("tune-at");
 

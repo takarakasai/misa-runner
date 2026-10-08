@@ -191,6 +191,8 @@ pub struct Limits {
     /// **「1 段上げる」を書くには基準値が要る。** 周期は歩容ごとに違うので
     /// 3 つ持ち、歩容を替えたらその歩容の基準へ戻す。
     pub base_tune: [GaitTune; 3],
+    /// 周期を上書きするときの上限 [s]（`gait.max_cycle_s`）。
+    pub cycle_max: f64,
     /// 起動時の WBC / 歩容コントローラ。`o` / `p` の巡回はここから数える。
     pub wbc_initial: WbcRequest,
     pub controller_initial: GaitControllerRequest,
@@ -221,6 +223,7 @@ impl Limits {
             attitude_max: cfg.gait.body_attitude_max_rad,
             base_tune: [GaitSelect::Crawl, GaitSelect::Walk, GaitSelect::Trot]
                 .map(|g| crate::robot::base_gait_tune(&cfg.gait, g)),
+            cycle_max: cfg.gait.tune_cycle_max_s(),
             wbc_initial: match (cfg.wbc.enabled, cfg.wbc.output) {
                 (false, _) => WbcRequest::Off,
                 (true, crate::config::WbcOutput::Torque) => WbcRequest::Torque,
@@ -347,7 +350,7 @@ pub fn apply(intent: &mut Intent, key: Key, lim: &Limits) {
                 Knob::Duty => (&mut t.duty_factor, base.duty_factor),
             };
             *f.0 = Some(f.0.or(f.1).unwrap_or(0.0) + d);
-            *t = t.clamped();
+            *t = t.clamped_to(lim.cycle_max);
         }
         Key::TuneReset => intent.gait_tune = lim.base_of(intent.gait),
         // **最初の 1 押しは起動時の設定から数える**（`None` は「そのまま」）。
@@ -793,6 +796,7 @@ mod tests {
             height_range: 0.08,
             attitude_max: 0.20,
             base_tune: [base_tune(0.85), base_tune(0.75), base_tune(0.5)],
+            cycle_max: GaitTune::CYCLE_S.1,
             wbc_initial: WbcRequest::Off,
             knee_initial: misa_core::KneePatternRequest::BothBack,
             controller_initial: GaitControllerRequest::Champ,

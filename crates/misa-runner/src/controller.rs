@@ -2921,7 +2921,7 @@ impl Controller {
     ///
     /// **`LinearCrawl` では効かない。** あちらは `GaitConfig` を持たない。
     fn apply_gait_tune(&mut self, tune: &misa_core::GaitTune) {
-        let want = tune.clamped();
+        let want = tune.clamped_to(self.cfg.gait.tune_cycle_max_s());
         if want == self.gait_tune {
             return;
         }

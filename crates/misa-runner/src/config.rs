@@ -912,6 +912,16 @@ impl Default for WbcConfig {
 }
 
 impl GaitTuning {
+    /// 実行中に上書きする周期の上限 [s]（[`Self::max_cycle_s`]）。
+    pub fn tune_cycle_max_s(&self) -> f64 {
+        self.max_cycle_s.unwrap_or_else(|| {
+            [self.crawl_cycle_s, self.walk_cycle_s, self.trot_cycle_s]
+                .into_iter()
+                .flatten()
+                .fold(misa_core::GaitTune::CYCLE_S.1, f64::max)
+        })
+    }
+
     /// **その方式が使う 1 段の時間** [s]。
     ///
     /// 方式ごとに別の欄を持つので、**読む所と書く所がずれると
@@ -2106,6 +2116,24 @@ pub struct GaitTuning {
     pub walk_cycle_s: Option<f64>,
     #[serde(default)]
     pub trot_cycle_s: Option<f64>,
+    /// 歩容種別ごとの接地比 [0.30, 0.95]。指定が無ければ `quadruped-gait` のプリセット値
+    /// （crawl 0.85 / walk 0.75 / trot 0.5）。
+    ///
+    /// **遊脚の時間は 周期 × (1 − 接地比)。** 接地比の高い歩容は、周期を伸ばしても遊脚は
+    /// 短いまま（0.85 なら周期の 15 %）なので、1 本ずつゆっくり置きたいときは接地比も下げる。
+    /// crawl は 0.75 より下げると 3 脚支持の時間が無くなる（1 本ずつ出す歩容でなくなる）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crawl_duty: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub walk_duty: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trot_duty: Option<f64>,
+    /// 実行中に上書きする周期（操縦の `t` / `g`、シムの `--cycle`）の上限 [s]。
+    ///
+    /// 省略時は 2 s と、上の 3 つの周期のうち長いほう。**基準の周期を 2 s より長く
+    /// したプロファイルで、操縦で周期を触った瞬間に 2 s へ丸められないため。**
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_cycle_s: Option<f64>,
     /// 1 歩の最大歩幅 [m]。指定が無ければ `quadruped-gait` のプリセット値
     /// （crawl 0.06 / walk 0.08 / trot 0.10）。
     ///
@@ -2281,6 +2309,10 @@ impl Default for GaitTuning {
             crawl_cycle_s: None,
             walk_cycle_s: None,
             trot_cycle_s: None,
+            crawl_duty: None,
+            walk_duty: None,
+            trot_duty: None,
+            max_cycle_s: None,
             step_length_m: None,
         }
     }

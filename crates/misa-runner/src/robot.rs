@@ -905,6 +905,11 @@ pub fn base_gait_config(tuning: &GaitTuning, select: GaitSelect) -> GaitConfig {
     if let Some(step) = tuning.step_length_m {
         cfg.max_step_length_m = step;
     }
+    // **遊脚の時間は 周期 × (1 − 接地比)。** 理由は
+    // [`crate::config::GaitTuning::crawl_duty`]。
+    if let Some(duty) = duty_of(tuning, select) {
+        cfg.duty_factor = duty.clamp(misa_core::GaitTune::DUTY.0, misa_core::GaitTune::DUTY.1);
+    }
     cfg
 }
 
@@ -918,7 +923,7 @@ pub fn tuned_gait_config(
     tune: &misa_core::GaitTune,
 ) -> GaitConfig {
     let mut cfg = base_gait_config(tuning, select);
-    let t = tune.clamped();
+    let t = tune.clamped_to(tuning.tune_cycle_max_s());
     if let Some(v) = t.cycle_period_s {
         cfg.cycle_period_s = v;
     }
@@ -942,6 +947,14 @@ pub fn base_gait_tune(tuning: &GaitTuning, select: GaitSelect) -> misa_core::Gai
         swing_height_m: Some(c.swing_height_m),
         step_length_m: Some(c.max_step_length_m),
         duty_factor: Some(c.duty_factor),
+    }
+}
+
+fn duty_of(tuning: &GaitTuning, select: GaitSelect) -> Option<f64> {
+    match select {
+        GaitSelect::Crawl => tuning.crawl_duty,
+        GaitSelect::Walk => tuning.walk_duty,
+        GaitSelect::Trot => tuning.trot_duty,
     }
 }
 
@@ -1126,6 +1139,39 @@ mod tests {
         }
         assert_eq!(gait_mode_of(GaitSelect::Crawl, &auto_on), GaitMode::LinearCrawl);
         assert_eq!(gait_mode_of(GaitSelect::Walk, &auto_on), GaitMode::Champ);
+    }
+
+    /// **接地比はプロファイルで歩容ごとに決められる。** 書かなければプリセットのまま。
+    /// 遊脚の時間は 周期 × (1 − 接地比) なので、ゆっくり置きたいときはここを下げる。
+    #[test]
+    fn the_duty_factor_comes_from_the_profile_per_gait() {
+        let plain = GaitTuning::default();
+        let preset = base_gait_config(&plain, GaitSelect::Crawl).duty_factor;
+        let t = GaitTuning { crawl_duty: Some(0.7), trot_duty: Some(0.99), ..GaitTuning::default() };
+        assert_eq!(base_gait_config(&t, GaitSelect::Crawl).duty_factor, 0.7);
+        // 範囲（GaitTune::DUTY）へ丸める。
+        assert_eq!(base_gait_config(&t, GaitSelect::Trot).duty_factor, misa_core::GaitTune::DUTY.1);
+        // 書いていない歩容は変わらない。
+        assert_eq!(
+            base_gait_config(&t, GaitSelect::Walk).duty_factor,
+            base_gait_config(&plain, GaitSelect::Walk).duty_factor
+        );
+        assert!(preset > 0.7);
+    }
+
+    /// **周期の上書きの上限は、2 s と基準の周期の長いほう（または `max_cycle_s`）。**
+    /// 基準を 2 s より長くしたのに、操縦で周期を触った瞬間に 2 s へ丸められないため。
+    #[test]
+    fn the_cycle_override_is_capped_by_the_profile() {
+        let plain = GaitTuning::default();
+        assert_eq!(plain.tune_cycle_max_s(), misa_core::GaitTune::CYCLE_S.1);
+        let long = GaitTuning { crawl_cycle_s: Some(6.0), ..GaitTuning::default() };
+        assert_eq!(long.tune_cycle_max_s(), 6.0);
+        let tune = misa_core::GaitTune { cycle_period_s: Some(5.0), ..Default::default() };
+        assert_eq!(tuned_gait_config(&plain, GaitSelect::Crawl, &tune).cycle_period_s, misa_core::GaitTune::CYCLE_S.1);
+        assert_eq!(tuned_gait_config(&long, GaitSelect::Crawl, &tune).cycle_period_s, 5.0);
+        let capped = GaitTuning { max_cycle_s: Some(3.0), ..long };
+        assert_eq!(tuned_gait_config(&capped, GaitSelect::Crawl, &tune).cycle_period_s, 3.0);
     }
 
     /// [`speed_ceiling`] は実測の飽和点と合う。
