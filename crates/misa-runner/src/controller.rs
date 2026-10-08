@@ -172,6 +172,8 @@ pub struct Controller {
     /// 2 tick 目以降は滑らかなので、跳ぶのは切り替わりの 1 点だけ。
     /// ここで鈍らせれば消える。
     ramped_v: [f64; 3],
+    /// 有限でない速度指令を一度言ったか（[`Self::limit_velocity_cmd`]）。
+    warned_bad_velocity: bool,
     /// 一次遅れを掛けた後の胴体姿勢 `[roll, pitch]` (rad)。
     ///
     /// **CH8 を切り替えた瞬間に胴体が跳ねないため。** 指令をそのまま
@@ -342,6 +344,7 @@ impl Controller {
             warned_chicken_head: false,
             applied_height_m: stance_height_m,
             ramped_v: [0.0; 3],
+            warned_bad_velocity: false,
             settling_s: 0.0,
             tilt_rad: [0.0; 3],
             warned_tilt_reach: false,
@@ -785,6 +788,8 @@ impl Controller {
             // 起立中は歩容を止める（速度ゼロ = 接地したまま）。
             _ => [0.0; 3],
         };
+        // **どの口から来た指令もここで上限へ丸める**（[`Self::limit_velocity_cmd`]）。
+        let want = self.limit_velocity_cmd(want);
         let want = self.crawl_start_gate(want);
         let v = self.ramp_velocity(want, dt);
         self.apply_gait_tune(&cmd.gait_tune);
@@ -1097,6 +1102,33 @@ impl Controller {
         let d = target - self.com_shift_now;
         let n = d.norm();
         self.com_shift_now += if n > step && step > 0.0 { d * (step / n) } else { d };
+    }
+
+    /// 速度指令を `gait.max_vx_m_s` / `max_vy_m_s` / `max_wz_rad_s` へ丸める。**有限でない成分が
+    /// 1 つでもあれば全軸 0**（止まる）。
+    ///
+    /// キーボードとプロポは自分で上限へ丸めるが、ROS の `cmd_vel`（と keel-runner の
+    /// `base_velocity_command`）は Twist をそのまま入れる。ランプ（[`Self::ramp_velocity`]）は
+    /// 変化の速さしか見ないので、丸めないと 1.0 m/s がそのまま `ramped_v` に溜まる。歩容は歩幅で
+    /// 頭打ちになる（footstep の `max_step_length_m`）が、`ramped_v` は WBC の速度の目標
+    /// （`body_velocity`）にもなるので、**WBC だけが 1.0 m/s へ胴を押し続けて足が滑る**。旋回は
+    /// 歩容の計画ヨーが指令のまま回り、WBC のヨーの目標が実際の向きから離れ続ける。止める側も
+    /// 1.0 から `velocity_ramp_stop_s` のレートで下ろすので数秒歩き続ける。NaN はランプに入ると
+    /// `ramped_v` に残り続け、関節の目標まで NaN になる。直線の保持（`hold_velocity`）の前後の
+    /// 速さも操縦のままなので、丸めるのはその後のここ。
+    fn limit_velocity_cmd(&mut self, want: [f64; 3]) -> [f64; 3] {
+        if !want.iter().all(|v| v.is_finite()) {
+            if !self.warned_bad_velocity {
+                self.warned_bad_velocity = true;
+                log::warn!("速度指令に有限でない値があります（{want:?}）。止まります");
+            }
+            return [0.0; 3];
+        }
+        self.warned_bad_velocity = false;
+        let g = &self.cfg.gait;
+        let max = [g.max_vx_m_s.abs(), g.max_vy_m_s.abs(), g.max_wz_rad_s.abs()];
+        // `f64::clamp` は上限が NaN だと panic するので max / min で。
+        std::array::from_fn(|k| want[k].max(-max[k]).min(max[k]))
     }
 
     /// **crawl の歩き出しは、重心を寄せ終わってから。**
@@ -3466,6 +3498,62 @@ mod tests {
             assert!(c.ramped_v.iter().all(|v| *v == 0.0), "round {round}: 止まらない");
         }
         assert!(walked > 0.0);
+    }
+
+    /// **速度指令は上限で頭打ちにし、有限でない値では止まる。** ROS の Twist は丸めずに
+    /// 入ってくる（1.0 m/s、旋回 3 rad/s、NaN）。歩容へ渡す速度（= WBC の速度の目標）が
+    /// `max_*` を超えないこと、止めればランプの止まる側の時間で 0 へ戻ること、NaN を入れても
+    /// 関節の目標が有限のままであることを見る。
+    #[test]
+    fn an_excessive_or_non_finite_velocity_command_is_limited() {
+        let dt = 0.005;
+        let mut c = controller();
+        let stand = cmd(ModeRequest::Walk);
+        run_until(&mut c, &stand, State::Active, 20.0);
+        let max = [c.cfg.gait.max_vx_m_s, c.cfg.gait.max_vy_m_s, c.cfg.gait.max_wz_rad_s];
+        for want in [[1.0, 0.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, 3.0], [1.0, -1.0, -3.0]] {
+            let mut go = stand.clone();
+            go.velocity.vx_m_s = want[0];
+            go.velocity.vy_m_s = want[1];
+            go.velocity.wz_rad_s = want[2];
+            for _ in 0..((10.0 / dt) as usize) {
+                c.tick(&go, &JointVec::zeros(), imu(), dt);
+                for k in 0..3 {
+                    assert!(c.ramped_v[k].abs() <= max[k] + 1e-12, "{want:?}: 軸 {k} が {}", c.ramped_v[k]);
+                }
+            }
+            for k in 0..3 {
+                if want[k] != 0.0 {
+                    assert!((c.ramped_v[k] - want[k].signum() * max[k]).abs() < 1e-9, "{want:?}: 上限に届かない {:?}", c.ramped_v);
+                }
+            }
+            // 止める: 止まる側のランプ + 着地待ちのうちに 0。
+            let settle = c.cfg.gait.velocity_ramp_stop_s + c.cfg.gait.stop_settle_s + 0.1;
+            for _ in 0..((settle / dt) as usize) {
+                c.tick(&stand, &JointVec::zeros(), imu(), dt);
+            }
+            assert!(c.ramped_v.iter().all(|v| *v == 0.0), "{want:?}: 止まらない {:?}", c.ramped_v);
+        }
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut go = stand.clone();
+            go.velocity.vx_m_s = 0.01;
+            for _ in 0..200 {
+                c.tick(&go, &JointVec::zeros(), imu(), dt);
+            }
+            go.velocity.wz_rad_s = bad;
+            for _ in 0..((5.0 / dt) as usize) {
+                let out = c.tick(&go, &JointVec::zeros(), imu(), dt);
+                assert!(c.ramped_v.iter().all(|v| v.is_finite()), "{bad}: {:?}", c.ramped_v);
+                assert!(out.targets.legs.iter().flatten().all(|q| q.is_finite()), "{bad}: 関節の目標が有限でない");
+            }
+            assert!(c.ramped_v.iter().all(|v| *v == 0.0), "{bad}: 止まらない {:?}", c.ramped_v);
+            // 有限に戻れば、また歩ける。
+            go.velocity.wz_rad_s = 0.0;
+            for _ in 0..((2.0 / dt) as usize) {
+                c.tick(&go, &JointVec::zeros(), imu(), dt);
+            }
+            assert!(c.ramped_v[0] > 0.0, "{bad} の後に歩き出せない");
+        }
     }
 
     /// **hip ロールの脚では `min_body_height_m` を読まない**（その脚の屈伸の下限は変わらない）。
