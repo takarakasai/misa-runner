@@ -859,6 +859,8 @@ pub fn run(
                     last_tick.elapsed().as_secs_f64(),
                 )
             });
+        // **解が続けて使えなければ歩くのをやめる**（`wbc.reject_stop_s`。次の周期の速度指令から効く）。
+        controller.wbc_stop_request(plan.as_ref().is_some_and(|p| p.status.stop_requested));
         // **目標の関節速度**（1 周期差分 × `[hardware] mit_velocity_feedforward`）。
         // MIT の q̇_d に載せて追従の遅れを消す。最初の周期と、脱力からの復帰は 0。
         let target_qd = {

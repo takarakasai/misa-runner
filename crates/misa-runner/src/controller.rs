@@ -174,6 +174,11 @@ pub struct Controller {
     ramped_v: [f64; 3],
     /// 有限でない速度指令を一度言ったか（[`Self::limit_velocity_cmd`]）。
     warned_bad_velocity: bool,
+    /// **全身制御が止まれと言ったか**（[`Self::wbc_stop_request`]）。立っている間は
+    /// 速度指令を 0 にし、操縦の指令が一度 0 に戻ったら解く。
+    fault_stop: bool,
+    /// 止まる理由を一度言ったか。止まれが解けたら戻す。
+    fault_warned: bool,
     /// 一次遅れを掛けた後の胴体姿勢 `[roll, pitch]` (rad)。
     ///
     /// **CH8 を切り替えた瞬間に胴体が跳ねないため。** 指令をそのまま
@@ -345,6 +350,8 @@ impl Controller {
             applied_height_m: stance_height_m,
             ramped_v: [0.0; 3],
             warned_bad_velocity: false,
+            fault_stop: false,
+            fault_warned: false,
             settling_s: 0.0,
             tilt_rad: [0.0; 3],
             warned_tilt_reach: false,
@@ -790,6 +797,7 @@ impl Controller {
         };
         // **どの口から来た指令もここで上限へ丸める**（[`Self::limit_velocity_cmd`]）。
         let want = self.limit_velocity_cmd(want);
+        let want = self.apply_fault_stop(want);
         let want = self.crawl_start_gate(want);
         let v = self.ramp_velocity(want, dt);
         self.apply_gait_tune(&cmd.gait_tune);
@@ -1129,6 +1137,33 @@ impl Controller {
         let max = [g.max_vx_m_s.abs(), g.max_vy_m_s.abs(), g.max_wz_rad_s.abs()];
         // `f64::clamp` は上限が NaN だと panic するので max / min で。
         std::array::from_fn(|k| want[k].max(-max[k]).min(max[k]))
+    }
+
+    /// **全身制御から「止まれ」を受ける**（[`crate::config::WbcConfig::reject_stop_s`]）。
+    /// 制御ループが毎周期、解が使えない周期が続いているか（`on`）を渡す。続いている間は
+    /// 速度指令を 0 にして止まる（遊脚は着地を待つ。止まり方はふだんの停止と同じ）。
+    pub fn wbc_stop_request(&mut self, on: bool) {
+        if !on {
+            self.fault_warned = false;
+            return;
+        }
+        if !self.fault_warned {
+            self.fault_warned = true;
+            log::warn!("全身制御の解が続けて使えないので、歩くのをやめます（速度指令を 0 に戻すと解けます）");
+        }
+        self.fault_stop = true;
+    }
+
+    /// [`Self::wbc_stop_request`] を受けている間は 0。**操縦の指令が 0 に戻ったら解く**
+    /// （押しっぱなしのまま勝手に歩き出さない）。
+    fn apply_fault_stop(&mut self, want: [f64; 3]) -> [f64; 3] {
+        if !self.fault_stop {
+            return want;
+        }
+        if want.iter().all(|v| *v == 0.0) {
+            self.fault_stop = false;
+        }
+        [0.0; 3]
     }
 
     /// **crawl の歩き出しは、重心を寄せ終わってから。**
@@ -3498,6 +3533,34 @@ mod tests {
             assert!(c.ramped_v.iter().all(|v| *v == 0.0), "round {round}: 止まらない");
         }
         assert!(walked > 0.0);
+    }
+
+    /// **全身制御が止まれと言ったら速度 0 へ落とし、操縦の指令が 0 に戻るまで歩き出さない。**
+    #[test]
+    fn a_fault_stop_holds_the_velocity_at_zero_until_the_command_returns_to_zero() {
+        let dt = 0.005;
+        let mut c = controller();
+        let stand = cmd(ModeRequest::Walk);
+        run_until(&mut c, &stand, State::Active, 20.0);
+        let mut go = stand.clone();
+        go.velocity.vx_m_s = c.cfg.gait.max_vx_m_s;
+        for _ in 0..((5.0 / dt) as usize) {
+            c.tick(&go, &JointVec::zeros(), imu(), dt);
+        }
+        assert!(c.ramped_v[0] > 0.0, "歩き出していない");
+        for _ in 0..((10.0 / dt) as usize) {
+            c.wbc_stop_request(true);
+            c.tick(&go, &JointVec::zeros(), imu(), dt);
+        }
+        c.wbc_stop_request(false);
+        assert_eq!(c.ramped_v[0], 0.0, "押しっぱなしでも止まる");
+        // 0 に戻すと解け、次の指令で歩き出す。
+        c.tick(&stand, &JointVec::zeros(), imu(), dt);
+        assert!(!c.fault_stop);
+        for _ in 0..((5.0 / dt) as usize) {
+            c.tick(&go, &JointVec::zeros(), imu(), dt);
+        }
+        assert!(c.ramped_v[0] > 0.0, "解けた後に歩き出さない");
     }
 
     /// **速度指令は上限で頭打ちにし、有限でない値では止まる。** ROS の Twist は丸めずに

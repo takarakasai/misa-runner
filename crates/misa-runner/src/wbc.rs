@@ -180,8 +180,16 @@ pub struct WbcStatus {
     /// 解が出した接地力の鉛直成分の合計 [N]。体重（`m·g`）と大きく違えば
     /// 参照か接地フラグが疑わしい。
     pub f_z_total_n: f64,
-    /// **検算に落ちて解を捨てたか。** 捨てた周期は重力補償トルクだけを出す。
+    /// **検算に落ちて解を捨てたか。** 捨てた周期は重力補償トルクだけを出す
+    /// （[`crate::config::WbcConfig::reject_hold_s`] の間は直前のトルクを持つ）。
     pub rejected: bool,
+    /// 捨てた周期に、直前に採用したトルクを持ったか。
+    pub held: bool,
+    /// **捨てる周期が `reject_stop_s` を超えて続いたか。** 制御ループはこれを見て
+    /// 歩くのをやめる（[`crate::controller::Controller::wbc_stop_request`]）。
+    pub stop_requested: bool,
+    /// 遊脚の上限（`swing_max_torque_nm`）で τ を削った軸があったか。
+    pub swing_capped: bool,
     /// 参照が MPC 由来か。**`false` なら準静的な自前の参照**で、MPC 歩容を
     /// 選んだつもりで CHAMP のままだった、というのがここで分かる。
     pub mpc_driven: bool,
@@ -312,6 +320,12 @@ pub struct WbcLayer {
     swing_vel_pred: [[f64; 3]; 4],
     /// 前周期に遊脚だったか。離地の周期で積分をリセットするため。
     was_swing: [bool; 4],
+    /// 脚ごとの「遊脚の枠」の効き 0（立脚）〜 1（遊脚）。`swing_torque_ramp_s` で動く。
+    swing_share: [f64; 4],
+    /// 直前に採用した τ（遊脚の上限を掛けた後）。捨てた周期に持つ値。
+    last_tau: Option<[[f64; 3]; 4]>,
+    /// 検算に続けて落ちている時間 [s]。
+    rejected_s: f64,
 }
 
 impl WbcLayer {
@@ -443,6 +457,9 @@ impl WbcLayer {
             p0_iq_margin: 0.0,
             swing_vel_pred: [[0.0; 3]; 4],
             was_swing: [false; 4],
+            swing_share: [0.0; 4],
+            last_tau: None,
+            rejected_s: 0.0,
         })
     }
 
@@ -471,6 +488,9 @@ impl WbcLayer {
         self.x_prev = None;
         self.grf_seeded = false;
         self.was_swing = [false; 4];
+        self.swing_share = [0.0; 4];
+        self.last_tau = None;
+        self.rejected_s = 0.0;
     }
 
     /// 1 周期解く。
@@ -709,6 +729,28 @@ impl WbcLayer {
         } else {
             self.rejected_run = 0;
         }
+        // **捨てた周期が短ければ直前のトルクを持つ。長く続けば止まる。**
+        // 重力補償へ落とすと立脚のトルクが一瞬抜け、次に採用した周期で跳んで戻る。
+        self.rejected_s = if sane { 0.0 } else { self.rejected_s + obs.dt.max(0.0) };
+        let hold = !sane
+            && self.cfg.reject_hold_s > 0.0
+            && self.rejected_s <= self.cfg.reject_hold_s + 1e-9
+            && self.last_tau.is_some();
+        let stop_requested = !sane
+            && self.cfg.reject_stop_s > 0.0
+            && self.rejected_s >= self.cfg.reject_stop_s - 1e-9;
+        // 遊脚の枠の効き。離地で 0 → 1、着地で 1 → 0 を `swing_torque_ramp_s` で。
+        let swing_cap = self.cfg.swing_max_torque_nm;
+        let share_step = if self.cfg.swing_torque_ramp_s > 1e-9 {
+            obs.dt.max(0.0) / self.cfg.swing_torque_ramp_s
+        } else {
+            1.0
+        };
+        for leg in 0..4 {
+            let want = if obs.stance[leg] { 0.0 } else { 1.0 };
+            let d = (want - self.swing_share[leg]).clamp(-share_step, share_step);
+            self.swing_share[leg] += d;
+        }
 
         if std::env::var_os("MISA_WBC_DEBUG").is_some() {
             let f = |x: f64| (x * 100.0).round() / 100.0;
@@ -752,8 +794,11 @@ impl WbcLayer {
             mpc_driven,
             f_z_total_n: f_z_total,
             rejected: !sane,
+            held: hold,
+            stop_requested,
             ..WbcStatus::default()
         };
+        let mut accepted_tau = [[0.0; 3]; 4];
 
         // ── 出力へ落とす ────────────────────────────────────
         //
@@ -780,9 +825,29 @@ impl WbcLayer {
                 let vi = self.leg_v_idx[leg][k];
                 let (q_ddot, tau) = if sane {
                     (sol.q_ddot[vi], sol.tau[vi - 6])
+                } else if let (true, Some(last)) = (hold, self.last_tau.as_ref()) {
+                    (0.0, last[leg][k])
                 } else {
                     (0.0, tau_gravity[vi - 6])
                 };
+                // **遊脚の上限。** 立脚の枠（トルク上限）と遊脚の枠の間を効きで移る。
+                let tau = if swing_cap > 0.0 && self.swing_share[leg] > 0.0 {
+                    let s = self.swing_share[leg];
+                    let full = self.torque_max[vi - 6].abs();
+                    let cap = if s >= 1.0 {
+                        swing_cap.min(full)
+                    } else {
+                        full * (1.0 - s) + swing_cap.min(full) * s
+                    };
+                    let c = tau.max(-cap).min(cap);
+                    if c != tau {
+                        status.swing_capped = true;
+                    }
+                    c
+                } else {
+                    tau
+                };
+                accepted_tau[leg][k] = tau;
                 status.tau_max_nm = status.tau_max_nm.max(tau.abs());
 
                 // 遊脚の加速度誤差積分（Grandia 2022 式 39–40）。離地の周期で
@@ -851,6 +916,9 @@ impl WbcLayer {
 
         for leg in 0..4 {
             self.was_swing[leg] = !obs.stance[leg];
+        }
+        if sane {
+            self.last_tau = Some(accepted_tau);
         }
 
         WbcPlan {
@@ -1732,6 +1800,121 @@ mod tests {
 
     /// **4 脚とも浮いていれば接地力 0 が正しい。** そこで検算を効かせると
     /// 遊脚期のたびに捨てることになる。
+    fn stand_obs<'a>(stand: &'a JointVec, zero: &'a JointVec, stance: [bool; 4]) -> WbcObservation<'a> {
+        WbcObservation {
+            measured_q: stand,
+            measured_qd: zero,
+            target_q: stand,
+            target_foot_body: [na::Vector3::zeros(); 4],
+            attitude_rad: [0.0; 3],
+            gyro_rad_s: [0.0; 3],
+            planned_yaw_rad: 0.0,
+            body_velocity: [0.0; 3],
+            body: level_stand(),
+            mpc: None,
+            stance,
+            contact_weight: [1.0; 4],
+            contact_weighted: false,
+            dt: 0.005,
+        }
+    }
+
+    /// **遊脚の τ は `swing_max_torque_nm` に収まる。** 枠は `swing_torque_ramp_s` で
+    /// 移るので、離地の周期にはまだ立脚の枠で、時間が経つと遊脚の枠になる。立脚は削らない。
+    #[test]
+    fn swing_leg_torque_is_capped_after_the_ramp() {
+        let r = robot();
+        let stand = crate::robot::rest_pose(&crate::config::AppConfig::default(), &r);
+        let zero = JointVec::zeros();
+        let cap = 0.05;
+        let mk = |cap: f64| {
+            WbcLayer::new(
+                &r,
+                &WbcConfig { enabled: true, swing_max_torque_nm: cap, swing_torque_ramp_s: 0.02, ..WbcConfig::default() },
+            )
+            .unwrap()
+        };
+        let (mut free, mut capped) = (mk(0.0), mk(cap));
+        let stance = [false, true, true, true];
+        let mut last = (None, None);
+        for tick in 0..10 {
+            let a = free.solve(&stand_obs(&stand, &zero, stance));
+            let b = capped.solve(&stand_obs(&stand, &zero, stance));
+            if tick == 0 {
+                // 離地の周期は効き 0.25 なので、枠はまだ遊脚の枠より広い。
+                assert!((0..3).any(|k| b.legs[0][k].torque_nm.abs() > cap), "離地の周期から削り切っている");
+            }
+            last = (Some(a), Some(b));
+        }
+        let (a, b) = (last.0.unwrap(), last.1.unwrap());
+        for k in 0..3 {
+            assert!(b.legs[0][k].torque_nm.abs() <= cap + 1e-12, "遊脚 {k}: {}", b.legs[0][k].torque_nm);
+        }
+        assert!(
+            (0..3).any(|k| a.legs[0][k].torque_nm.abs() > cap),
+            "削る前の遊脚の τ が枠より小さく、試験になっていない"
+        );
+        assert!(b.status.swing_capped);
+        for leg in 1..4 {
+            for k in 0..3 {
+                assert!(
+                    (a.legs[leg][k].torque_nm - b.legs[leg][k].torque_nm).abs() < 0.5,
+                    "立脚 {leg}/{k} が変わった: {} → {}",
+                    a.legs[leg][k].torque_nm,
+                    b.legs[leg][k].torque_nm
+                );
+            }
+        }
+    }
+
+    /// **捨てた周期は `reject_hold_s` の間だけ直前の τ を持ち、その後は重力補償。**
+    /// 捨てる周期が `reject_stop_s` を超えて続いたら止まれと言う。
+    #[test]
+    fn a_rejected_solution_holds_the_last_torque_then_falls_back_and_asks_to_stop() {
+        let r = robot();
+        let stand = crate::robot::rest_pose(&crate::config::AppConfig::default(), &r);
+        let zero = JointVec::zeros();
+        let mut w = WbcLayer::new(
+            &r,
+            &WbcConfig { enabled: true, reject_hold_s: 0.02, reject_stop_s: 0.1, ..WbcConfig::default() },
+        )
+        .unwrap();
+        let st = [true; 4];
+        let good = w.solve(&stand_obs(&stand, &zero, st));
+        assert!(!good.status.rejected);
+        // 検算を厳しくして、以後は必ず捨てさせる。
+        w.cfg.check_grf_min_frac = 5.0;
+        let mut ticks = 0;
+        loop {
+            ticks += 1;
+            let p = w.solve(&stand_obs(&stand, &zero, st));
+            assert!(p.status.rejected);
+            let t = ticks as f64 * 0.005;
+            if t <= 0.02 + 1e-9 {
+                assert!(p.status.held, "{t}");
+                for leg in 0..4 {
+                    for k in 0..3 {
+                        assert!((p.legs[leg][k].torque_nm - good.legs[leg][k].torque_nm).abs() < 1e-12);
+                    }
+                }
+            } else {
+                assert!(!p.status.held, "{t}");
+            }
+            assert_eq!(p.status.stop_requested, t >= 0.1 - 1e-9, "{t}");
+            if t > 0.12 {
+                break;
+            }
+        }
+        // 既定（0）では持たないし止まれとも言わない。
+        let mut off = WbcLayer::new(&r, &WbcConfig { enabled: true, ..WbcConfig::default() }).unwrap();
+        off.solve(&stand_obs(&stand, &zero, st));
+        off.cfg.check_grf_min_frac = 5.0;
+        for _ in 0..100 {
+            let p = off.solve(&stand_obs(&stand, &zero, st));
+            assert!(p.status.rejected && !p.status.held && !p.status.stop_requested);
+        }
+    }
+
     #[test]
     fn a_fully_airborne_tick_is_not_rejected() {
         let r = robot();

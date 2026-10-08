@@ -564,6 +564,32 @@ pub struct WbcConfig {
     /// インピーダンスの出力だけに効く — トルク出力は PD を持たないので倍率を
     /// 掛けない。抜けるときは従来どおり（τ_ff はその周期に消える）。範囲 [0, 5]。
     pub engage_ramp_s: f64,
+    /// **遊脚の前置トルクの上限** [N·m]（脚の 3 軸それぞれ）。`0` で無効（従来どおり）。
+    ///
+    /// 遊脚が要るのは脚自身の重さと振りの加速ぶんだけで、MuJoCo の歩きでは
+    /// 最大 27 N·m（立脚は 60 前後）。**解が遊脚に大きなトルクを出すと脚が
+    /// 振り上がり、戻りで足先を床へ叩きつける**（実機で離地直後の遊脚に
+    /// 157 N·m が出て、足先が 289 mm 跳ねた）。[`Self::max_torque_nm`] は
+    /// 立脚に合わせた値なので、遊脚にはそれより狭い枠を別に掛ける。
+    ///
+    /// 離地・着地の瞬間に枠が階段状に変わらないよう、
+    /// [`Self::swing_torque_ramp_s`] をかけて立脚の枠との間を移る。
+    /// トルク出力では WBC の τ の部分だけに掛ける（関節 PD は含めない）。
+    pub swing_max_torque_nm: f64,
+    /// 遊脚の上限へ移る時間 [s]（離地で立脚の枠 → 遊脚の枠、着地で逆）。範囲 [0, 1]。
+    pub swing_torque_ramp_s: f64,
+    /// **検算に落ちた周期で、直前に採用した前置トルクを持つ時間** [s]。`0` で無効
+    /// （従来どおり、その周期から重力補償トルクだけに落とす）。
+    ///
+    /// 解が捨てられるのは踏み替えの 1 周期が多く、そこで重力補償へ落とすと
+    /// 立脚のトルクが一瞬抜けて、次に採用した周期で跳んで戻る。短い間は
+    /// 直前の値を持つほうが連続になる。この時間を過ぎたら重力補償へ落とす。
+    pub reject_hold_s: f64,
+    /// **検算に落ち続けたら歩くのをやめる時間** [s]。`0` で無効。
+    ///
+    /// 連続でこの時間を超えたら、速度指令を 0 にして止まる（遊脚は着地を
+    /// 待ってから止まる。指令が一度 0 に戻るまで歩き出さない）。
+    pub reject_stop_s: f64,
     /// **解を採用する前に物理で検算するか。** 既定は有効。
     ///
     /// 階層 QP（HoQP）は優先度 0 の不等式を最小二乗で解くので、**拘束集合の
@@ -881,6 +907,10 @@ impl Default for WbcConfig {
             max_torque_nm_by_joint: None,
             max_torque_rate_nm_s: 0.0,
             engage_ramp_s: 0.0,
+            swing_max_torque_nm: 0.0,
+            swing_torque_ramp_s: 0.05,
+            reject_hold_s: 0.0,
+            reject_stop_s: 0.0,
             solution_check: true,
             check_grf_min_frac: 0.2,
             check_grf_max_frac: 3.0,
@@ -1038,6 +1068,18 @@ impl WbcConfig {
         }
         if !(0.0..=5.0).contains(&self.engage_ramp_s) {
             return Err(format!("wbc.engage_ramp_s = {} は 0〜5 s で（0 で無効）", self.engage_ramp_s));
+        }
+        if !(self.swing_max_torque_nm >= 0.0) {
+            return Err(format!("wbc.swing_max_torque_nm = {} は 0 以上で（0 で無効）", self.swing_max_torque_nm));
+        }
+        if !(0.0..=1.0).contains(&self.swing_torque_ramp_s) {
+            return Err(format!("wbc.swing_torque_ramp_s = {} は 0〜1 s で", self.swing_torque_ramp_s));
+        }
+        if !(0.0..=1.0).contains(&self.reject_hold_s) || !(0.0..=5.0).contains(&self.reject_stop_s) {
+            return Err(format!(
+                "wbc.reject_hold_s = {} は 0〜1 s、wbc.reject_stop_s = {} は 0〜5 s で（0 で無効）",
+                self.reject_hold_s, self.reject_stop_s
+            ));
         }
         Ok(())
     }
