@@ -460,6 +460,9 @@ fn print_help() {
                                    成立しない。**「接地中の足の滑り」を見る
          [--hold]                  **その場に留まる**（位置保持）。歩容へ入った
                                    時点の推定位置へ戻り続ける。要 gait.hold_position_kp
+                                   （gait.hold_mode = "line" なら直線に沿って前後に歩く）
+         [--odom-only]             胴体の位置の真値を制御に渡さない（実機と同じく
+                                   脚オドメトリだけ。位置保持・直線の保持の評価用）
          [--push t,dur,fx,fy,fz]   胴体を世界座標で押す（外乱応答）。
                                    **平地の無外乱歩行は外乱について何も言わない**
          [--csv PATH]              毎周期の「目標速度と実速度」を CSV に。
@@ -712,6 +715,7 @@ const BOOL_FLAGS: &[&str] = &[
     "chicken",
     "cam-fixed",
     "hold",
+    "odom-only",
     "safety-gate",
 ];
 

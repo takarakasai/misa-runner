@@ -766,7 +766,7 @@ impl Controller {
         self.apply_body_height(self.ramp_body_height(want_h, dt));
         let want = match cmd.mode {
             // **位置保持が効いていれば、操縦の速度指令より優先する。**
-            ModeRequest::Walk => match self.hold_velocity() {
+            ModeRequest::Walk => match self.hold_velocity(cmd) {
                 Some(v) => v,
                 None => [cmd.velocity.vx_m_s, cmd.velocity.vy_m_s, cmd.velocity.wz_rad_s],
             },
@@ -3125,6 +3125,22 @@ impl Controller {
             return;
         }
         if self.hold_target.is_none() {
+            if self.cfg.gait.hold_mode == crate::config::HoldMode::Line {
+                // **歩容に入ってから覚える。** 起立や下ろす途中の位置と向きは
+                // 歩き出す直線とは関係ない（`2` の前に入れておいてもよい）。
+                if self.state != State::Active {
+                    return;
+                }
+                let [x, y] = self.hold_center_here();
+                let yaw = self.hold_yaw_here();
+                self.hold_target = Some([x, y, yaw]);
+                log::info!(
+                    "直線に沿って歩きます（いまの位置と向き {:.1}° を通る直線）。**位置は脚\
+                     オドメトリ、向きは IMU の積算なので、長く歩くと直線ごと流れます**",
+                    yaw.to_degrees()
+                );
+                return;
+            }
             let [x, y] = self.hold_here();
             self.hold_target = Some([x, y, self.hold_yaw_here()]);
             log::info!(
@@ -3134,9 +3150,44 @@ impl Controller {
         }
     }
 
+    /// 直線の保持が見る「いまの位置」: 推定位置から crawl の重心移動で寄せている
+    /// ぶんを引いた点（[`crate::config::HoldMode::Line`]）。
+    fn hold_center_here(&self) -> [f64; 2] {
+        let [x, y] = self.hold_here();
+        let yaw = self.hold_yaw_here();
+        let (c, s) = (yaw.cos(), yaw.sin());
+        let d = self.com_shift_now;
+        [x - (d.x * c - d.y * s), y - (d.x * s + d.y * c)]
+    }
+
+    /// 直線の保持の速度指令。前後は `vx`（操縦のまま）、横と旋回は直線からのずれ。
+    fn line_velocity(&self, target: [f64; 3], vx: f64) -> [f64; 3] {
+        if vx == 0.0 {
+            return [0.0; 3];
+        }
+        let g = &self.cfg.gait;
+        let here = self.hold_center_here();
+        let yaw = self.hold_yaw_here();
+        // 直線の左向きの法線と、それに沿った横ずれ（左が正）。
+        let (nx, ny) = (-target[2].sin(), target[2].cos());
+        let e = (here[0] - target[0]) * nx + (here[1] - target[1]) * ny;
+        // 戻す向きの世界の速度を機体座標の横へ（実測ヨーで回す）。
+        let (cx, cy) = (-g.hold_position_kp * e * nx, -g.hold_position_kp * e * ny);
+        let vy = (-cx * yaw.sin() + cy * yaw.cos()).clamp(-g.max_vy_m_s, g.max_vy_m_s);
+        let wz = if g.hold_yaw_kp > 0.0 {
+            (g.hold_yaw_kp * crate::wbc::wrap_pi(target[2] - yaw)).clamp(-g.max_wz_rad_s, g.max_wz_rad_s)
+        } else {
+            0.0
+        };
+        [vx, vy, wz]
+    }
+
     /// 位置保持が効いているときの速度指令。効いていなければ `None`。
-    fn hold_velocity(&self) -> Option<[f64; 3]> {
+    fn hold_velocity(&self, cmd: &Intent) -> Option<[f64; 3]> {
         let target = self.hold_target?;
+        if self.cfg.gait.hold_mode == crate::config::HoldMode::Line {
+            return Some(self.line_velocity(target, cmd.velocity.vx_m_s));
+        }
         let kp = self.cfg.gait.hold_position_kp;
         let here = self.hold_here();
         let (ex, ey) = (target[0] - here[0], target[1] - here[1]);
@@ -3329,6 +3380,41 @@ mod tests {
         assert_eq!(c.ramp_body_height(0.30, 0.005), 0.30);
     }
 
+    /// **直線の保持**（`hold_mode = "line"`）: 前後は操縦のまま、横と旋回は直線からの
+    /// ずれを戻す向き。前後の指令が 0 なら何もしない。重心移動で寄せているぶんは
+    /// ずれに数えない。
+    #[test]
+    fn holding_a_line_keeps_the_forward_command_and_steers_back_onto_the_line() {
+        let mut c = controller();
+        c.cfg.gait.hold_mode = crate::config::HoldMode::Line;
+        c.cfg.gait.hold_position_kp = 0.5;
+        c.cfg.gait.hold_yaw_kp = 1.0;
+        c.cfg.gait.max_vy_m_s = 0.05;
+        c.cfg.gait.max_wz_rad_s = 0.1;
+        // +X 向きの直線。機体は左へ 0.04 m、左回りに 0.05 rad ずれている。
+        c.hold_target = Some([0.0, 0.0, 0.0]);
+        c.world_position = Some([0.3, 0.04]);
+        c.last_attitude_rad = [0.0, 0.0, 0.05];
+        let mut cmd = Intent::default();
+        cmd.velocity.vx_m_s = -0.02;
+        let [vx, vy, wz] = c.hold_velocity(&cmd).unwrap();
+        assert_eq!(vx, -0.02, "前後は操縦のまま（後退も）");
+        assert!((vy + 0.5 * 0.04 * 0.05_f64.cos()).abs() < 1e-9, "右へ戻る = {vy}");
+        assert!((wz + 0.05).abs() < 1e-9, "右へ回る = {wz}");
+        // 操縦の横・旋回は使わない。
+        cmd.velocity.vy_m_s = 0.05;
+        cmd.velocity.wz_rad_s = 0.1;
+        assert_eq!(c.hold_velocity(&cmd).unwrap(), [vx, vy, wz]);
+        // 重心移動で胴体だけ左へ 0.04 m 寄せているなら、ずれは無い。
+        c.last_attitude_rad = [0.0; 3];
+        c.com_shift_now = nalgebra::Vector2::new(0.0, 0.04);
+        assert!(c.hold_velocity(&cmd).unwrap()[1].abs() < 1e-12);
+        // 止まっているときは足踏みで直しに行かない。
+        cmd.velocity.vx_m_s = 0.0;
+        c.com_shift_now = nalgebra::Vector2::zeros();
+        assert_eq!(c.hold_velocity(&cmd).unwrap(), [0.0; 3]);
+    }
+
     /// 向きの保持は**実測ヨー**を見る。歩容の計画ヨーを見ても誤差は出ない。
     ///
     /// 押されて向きがずれた状態を作り、`hold_yaw_kp` が 0 なら wz は 0 のまま、
@@ -3344,10 +3430,10 @@ mod tests {
         c.last_attitude_rad = [0.0, 0.0, 0.20];
 
         c.cfg.gait.hold_yaw_kp = 0.0;
-        assert_eq!(c.hold_velocity().unwrap()[2], 0.0, "既定では向きを触らない");
+        assert_eq!(c.hold_velocity(&Intent::default()).unwrap()[2], 0.0, "既定では向きを触らない");
 
         c.cfg.gait.hold_yaw_kp = 2.0;
-        let wz = c.hold_velocity().unwrap()[2];
+        let wz = c.hold_velocity(&Intent::default()).unwrap()[2];
         assert!(wz < 0.0, "ずれを減らす向きに回る。得られた wz = {wz}");
         assert!(
             (wz + 2.0 * 0.20).abs() < 1e-9 || wz.abs() >= c.cfg.gait.max_wz_rad_s - 1e-9,
@@ -3357,7 +3443,7 @@ mod tests {
         // ±pi をまたぐ側を近道と見なす。
         c.hold_target = Some([0.0, 0.0, 3.10]);
         c.last_attitude_rad = [0.0, 0.0, -3.10];
-        let wz = c.hold_velocity().unwrap()[2];
+        let wz = c.hold_velocity(&Intent::default()).unwrap()[2];
         assert!(wz < 0.0, "6.2 rad 戻るのではなく 0.08 rad 進む。得られた wz = {wz}");
     }
 
@@ -3371,7 +3457,7 @@ mod tests {
         c.world_position = Some([0.0, 0.0]);
         // 機体が +90 度向いている。世界 +x への誤差は機体の -y。
         c.last_attitude_rad = [0.0, 0.0, std::f64::consts::FRAC_PI_2];
-        let v = c.hold_velocity().unwrap();
+        let v = c.hold_velocity(&Intent::default()).unwrap();
         assert!(v[0].abs() < 1e-9, "前後には出ない。得られた vx = {}", v[0]);
         assert!(v[1] < 0.0, "右へ寄る。得られた vy = {}", v[1]);
     }

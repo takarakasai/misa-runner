@@ -1081,6 +1081,23 @@ pub enum EstimatorKind {
     Kalman,
 }
 
+/// 位置保持（`Intent::hold_position`）のしかた。[`GaitTuning::hold_mode`]。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HoldMode {
+    /// 始めた時点の位置と向きに留まる（操縦の速度より優先）。
+    #[default]
+    Position,
+    /// 始めた時点の位置と向きを通る直線の上を、操縦の前後の速さで歩く。
+    ///
+    /// **横ずれは歩容の中心で測る。** crawl の重心移動（`crawl_com_shift`）は
+    /// 胴体だけを左右へ寄せるので、胴体の位置そのものを直線へ引くと寄せる
+    /// 動きと喧嘩する。寄せているぶんを引いた点（足の並びの中心）を見る。
+    /// **前後の指令が 0 のあいだは何もしない**（止まっているときに足踏みで
+    /// 直しに行かない）。
+    Line,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GaitControllerKind {
@@ -2046,6 +2063,14 @@ pub struct GaitTuning {
     /// ならない。地磁気や外部基準が無い実機では徐々に流れる。
     #[serde(default)]
     pub hold_yaw_kp: f64,
+    /// **保持のしかた**（[`HoldMode`]）。既定 `position`（従来どおり、その場に留まる）。
+    ///
+    /// `line` にすると、保持を始めた時点の位置と向きを通る**直線の上を前後に歩く**。
+    /// 前後の速さは操縦の指令のまま、横の速さと旋回は直線からの横ずれと向きのずれから
+    /// 作る（操縦の横・旋回は使わない）。ゲインは [`Self::hold_position_kp`]（横）と
+    /// [`Self::hold_yaw_kp`]（向き）、上限は `max_vy_m_s` / `max_wz_rad_s`。
+    #[serde(default)]
+    pub hold_mode: HoldMode,
     /// **外乱を受けたら立ち幅を広げる量** [m]（片側）。`0` で無効。
     ///
     /// 500 N 級の転倒は「足が食いついて、その足を支点に倒れる」= 躓きで
@@ -2291,6 +2316,7 @@ impl Default for GaitTuning {
             recovery_torque_scale: 0.0,
             hold_position_kp: 0.0,
             hold_yaw_kp: 0.0,
+            hold_mode: HoldMode::Position,
             recovery_stance_widen_m: 0.0,
             recovery_stance_widen_tau_s: default_widen_tau(),
             mpc_observe_pose: true,

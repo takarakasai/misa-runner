@@ -219,6 +219,7 @@ pub fn run(cfg: &AppConfig, cli: &Cli) -> Result<(), String> {
         }
     };
     let scripted = cli.str("pilot").unwrap_or("script") == "script";
+    let odom_only = cli.flag("odom-only");
     // プロポと ROS は操縦者が止めるまで回す。台本は --secs で切る。
     let interactive = !scripted;
 
@@ -706,7 +707,8 @@ pub fn run(cfg: &AppConfig, cli: &Cli) -> Result<(), String> {
         );
         // **シムは真値を持っている。** 位置保持の基準に入れる（実機では
         // モーションキャプチャ等がここに入る。無ければ脚オドメトリ）。
-        if let Some(p) = plant.base_position() {
+        // `--odom-only` は渡さない（実機と同じく、位置は脚オドメトリの積算だけ）。
+        if let (Some(p), false) = (plant.base_position(), odom_only) {
             controller.observe_world_position([p[0], p[1]]);
         }
         controller.observe_body(&body);

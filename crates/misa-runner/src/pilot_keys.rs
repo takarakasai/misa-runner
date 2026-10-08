@@ -66,6 +66,8 @@ pub enum Key {
     WbcCycle,
     /// 歩容コントローラを MPC ↔ CHAMP で切り替える（立っているときだけ効く）。
     ControllerToggle,
+    /// 位置保持（`gait.hold_mode` が `line` なら直線に沿って歩く）を入れる / 切る。
+    HoldToggle,
     /// 膝の向きを次へ / 前へ（`<<` → `<>` → `><` → `>>`。立って止まっているときだけ効く）。
     KneeNext,
     KneePrev,
@@ -170,6 +172,7 @@ pub fn decode(c: u8) -> Option<Key> {
         b'=' => Key::KneePhase(1),
         b'-' => Key::KneePhase(-1),
         b'p' => Key::ControllerToggle,
+        b'/' => Key::HoldToggle,
         b'h' | b'?' => Key::Help,
         // **Ctrl-C も自分で拾う。** raw モードでは端末が SIGINT を出さない
         // ので、これを見落とすと止められなくなる。
@@ -367,6 +370,7 @@ pub fn apply(intent: &mut Intent, key: Key, lim: &Limits) {
                 GaitControllerRequest::Mpc => GaitControllerRequest::Champ,
             })
         }
+        Key::HoldToggle => intent.hold_position = !intent.hold_position,
         Key::KneeNext => {
             intent.knee_pattern = Some(intent.knee_pattern.unwrap_or(lim.knee_initial).next());
         }
@@ -437,6 +441,8 @@ pub fn help(lim: &Limits, gait: GaitSelect) -> String {
          　**制御の構成（走らせながら替えられます）**\n\
          　  o        全身制御の出力を巡回  OFF → 位置 → トルク → OFF\n\
          　  p        歩容コントローラ MPC ↔ CHAMP（**立って止まっているときだけ**効く）\n\
+         　  /        位置保持を入れる / 切る（gait.hold_mode = \"line\" なら、押した時点の位置と向きを\n\
+         　           通る直線に沿って w / s で前後に歩く。要 gait.hold_position_kp。状態行に「保持」）\n\
          　  ] / [    膝の向きを次へ / 前へ  << → <> → >< → >>（**立って止まっているときだけ**。脚を浮かせて膝を伸ばし切る振り付けを通る）\n\
          　           **どこからどこへでも 1 回の振り付けで行きます。** 2 つ先を選びたければ\n\
          　           反転が始まる前に 2 回押すこと（いま選んでいる向きは状態行の「膝」に出ます）\n\
@@ -675,7 +681,7 @@ impl Pilot for KeyPilot {
         let mark = |v: Option<f64>, b: Option<f64>| if v == b { " " } else { "*" };
         format!(
             "キー {since} v=({:+.2},{:+.2},{:+.2}) 高さ{:+.2} 傾き({:+.2},{:+.2}) \
-             周期{}{:.2} 遊脚{}{:.3} 歩幅{}{:.3} 接地比{}{:.2} 膝 {}/{}",
+             周期{}{:.2} 遊脚{}{:.3} 歩幅{}{:.3} 接地比{}{:.2} 膝 {}/{}{}",
             l.intent.velocity.vx_m_s,
             l.intent.velocity.vy_m_s,
             l.intent.velocity.wz_rad_s,
@@ -697,6 +703,7 @@ impl Pilot for KeyPilot {
                 .knee_flip_style
                 .unwrap_or(self.limits.knee_style_initial)
                 .label(),
+            if l.intent.hold_position { " 保持" } else { "" },
         )
     }
 }
@@ -931,6 +938,12 @@ mod tests {
         assert_eq!(i.gait_controller, Some(GaitControllerRequest::Champ));
         assert_eq!(decode(b'o'), Some(Key::WbcCycle));
         assert_eq!(decode(b'p'), Some(Key::ControllerToggle));
+        assert_eq!(decode(b'/'), Some(Key::HoldToggle));
+        let mut h = misa_core::Intent::default();
+        apply(&mut h, Key::HoldToggle, &l);
+        assert!(h.hold_position);
+        apply(&mut h, Key::HoldToggle, &l);
+        assert!(!h.hold_position);
     }
 
     /// 試験用の基準値。接地比だけ歩容らしく変えてある。
