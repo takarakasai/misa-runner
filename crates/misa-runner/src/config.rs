@@ -2134,6 +2134,20 @@ pub struct GaitTuning {
     /// したプロファイルで、操縦で周期を触った瞬間に 2 s へ丸められないため。**
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_cycle_s: Option<f64>,
+    /// **crawl の重心移動**: 脚を上げる前に胴体を残り 3 脚の支えの三角形の内側へ寄せる量。
+    /// 三角形の重心までの割合 [0, 1]。**0（既定）で無効**（従来どおり）。
+    ///
+    /// 全方向の crawl（CHAMP / MPC）で効く（LinearCrawl は自分の横揺れを持つ）。遊脚が長い
+    /// ほど、3 脚で支えるあいだに胴体が支えの縁まわりへ倒れやすいので効く。
+    #[serde(default)]
+    pub crawl_com_shift: f64,
+    /// 重心移動を寄せ始める・戻す時間 [s]。離地のこの時間前から寄せ、着地からこの時間で戻す。
+    /// 省略時は遊脚の時間（周期 × (1 − 接地比)）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crawl_com_shift_ramp_s: Option<f64>,
+    /// 重心移動の速さの上限 [m/s]。
+    #[serde(default = "default_crawl_com_shift_rate")]
+    pub crawl_com_shift_rate_m_s: f64,
     /// 1 歩の最大歩幅 [m]。指定が無ければ `quadruped-gait` のプリセット値
     /// （crawl 0.06 / walk 0.08 / trot 0.10）。
     ///
@@ -2221,6 +2235,10 @@ fn default_stop_settle_s() -> f64 {
 
 fn default_body_attitude_tau_s() -> f64 {
     0.15
+}
+
+fn default_crawl_com_shift_rate() -> f64 {
+    0.1
 }
 
 fn default_height_range() -> f64 {
@@ -2313,6 +2331,9 @@ impl Default for GaitTuning {
             walk_duty: None,
             trot_duty: None,
             max_cycle_s: None,
+            crawl_com_shift: 0.0,
+            crawl_com_shift_ramp_s: None,
+            crawl_com_shift_rate_m_s: default_crawl_com_shift_rate(),
             step_length_m: None,
         }
     }

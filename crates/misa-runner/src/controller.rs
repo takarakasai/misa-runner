@@ -221,6 +221,13 @@ pub struct Controller {
     widen_now: f64,
     /// 最後に運動学へ渡した広げ量。変わったときだけ差し替える。
     applied_widen: f64,
+    /// crawl の重心移動のいまの量 [m]（胴体座標の xy、胴体を寄せる向き）。
+    /// [`Self::update_crawl_com_shift`]。
+    com_shift_now: nalgebra::Vector2<f64>,
+    /// 最後に運動学へ渡した重心移動の量。
+    applied_com_shift: nalgebra::Vector2<f64>,
+    /// 直前の周期の歩容の位相（重心移動が、どの脚がいつ上がるかを知るため）。
+    last_phases: Option<[(bool, f64); 4]>,
     observed_omega_world: nalgebra::Vector3<f64>,
     /// 直近の歩容出力から取った胴体姿勢と接地。可視化にだけ使う。
     ///
@@ -341,6 +348,9 @@ impl Controller {
             body_floor_reported: std::cell::Cell::new(false),
             widen_now: 0.0,
             applied_widen: 0.0,
+            com_shift_now: nalgebra::Vector2::zeros(),
+            applied_com_shift: nalgebra::Vector2::zeros(),
+            last_phases: None,
             observed_omega_world: nalgebra::Vector3::zeros(),
             body_view: BodyView::default(),
             contact_weight: [0.0; 4],
@@ -752,6 +762,7 @@ impl Controller {
         // （全歩容。[`Self::apply_body_height`]）。
         let want_h =
             self.clamp_body_height(self.robot.reference_height_m(&self.cfg.gait) + cmd.height_offset_m);
+        self.update_crawl_com_shift(dt);
         self.apply_body_height(self.ramp_body_height(want_h, dt));
         let want = match cmd.mode {
             // **位置保持が効いていれば、操縦の速度指令より優先する。**
@@ -772,6 +783,7 @@ impl Controller {
                 .set_body_attitude_observed(attitude_rad[0], attitude_rad[1]);
         }
         let out = self.gait.tick(dt);
+        self.last_phases = Some(std::array::from_fn(|s| (out.legs[s].phase.is_stance, out.legs[s].phase.sub_fraction)));
         if !out.all_reachable() {
             log::warn!("IK が届かない脚があります（姿勢がクランプされました）");
         }
@@ -989,6 +1001,7 @@ impl Controller {
         if (h - self.applied_height_m).abs() < 1e-6
             && same_offset
             && (self.widen_now - self.applied_widen).abs() < 1e-5
+            && (self.com_shift_now - self.applied_com_shift).norm() < 1e-6
         {
             return;
         }
@@ -997,6 +1010,63 @@ impl Controller {
         self.applied_height_m = h;
         self.applied_offset = self.stance_xy_offset;
         self.applied_widen = self.widen_now;
+        self.applied_com_shift = self.com_shift_now;
+    }
+
+    /// **crawl の重心移動**: 脚を上げる前に、胴体を残り 3 脚の支えの三角形の内側へ寄せる。
+    ///
+    /// 1 本ずつ出す歩容でも、3 脚で支えるあいだ重心が三角形の縁の近くにあると、胴体が
+    /// その縁まわりへ倒れ、戻るときに支えている脚が速く動く（遊脚が長いほど目立つ）。
+    /// `gait.crawl_com_shift`（三角形の重心までの割合、0 で無効 = 従来どおり）だけ寄せる。
+    ///
+    /// 寄せる先は、脚 i が上がる前後で「i 以外の 3 脚の足先の重心 − 4 脚の足先の重心」。
+    /// 脚 i の重みは、離地の `crawl_com_shift_ramp_s` 前から 0 → 1、遊脚中は 1、着地から
+    /// 同じ時間で 1 → 0（3 次の滑らかな曲線）。重みで平均し、`crawl_com_shift_rate_m_s` で
+    /// 速さを丸める。足先の基準位置を逆向きにずらして入れる（[`Self::stance_kinematics_with_offset`]）
+    /// — 着いている足は動けないので、胴体のほうが寄る。速度 0 で全脚が着いていれば 0 へ戻す。
+    fn update_crawl_com_shift(&mut self, dt: f64) {
+        let gain = self.cfg.gait.crawl_com_shift;
+        let target = match (self.last_phases, gain > 0.0 && self.gait_select == GaitSelect::Crawl) {
+            (Some(ph), true) if !(self.ramped_v.iter().all(|v| *v == 0.0) && ph.iter().all(|p| p.0)) => {
+                let duty = self.gait_duty.clamp(0.05, 0.99);
+                let t_stance = self.gait_cycle_s * duty;
+                let t_swing = self.gait_cycle_s * (1.0 - duty);
+                let ramp = self.cfg.gait.crawl_com_shift_ramp_s.unwrap_or(t_swing).max(1e-3);
+                let smooth = |x: f64| {
+                    let x = x.clamp(0.0, 1.0);
+                    x * x * (3.0 - 2.0 * x)
+                };
+                let kin = self.robot.stance_kinematics_at_height(&self.cfg.gait, self.applied_height_m);
+                let feet: [nalgebra::Vector2<f64>; 4] = std::array::from_fn(|s| {
+                    let f = kin.legs()[s].nominal_foot_body;
+                    nalgebra::Vector2::new(f.x + self.stance_xy_offset[s].x, f.y + self.stance_xy_offset[s].y)
+                });
+                let all = feet.iter().fold(nalgebra::Vector2::zeros(), |a, f| a + f) / 4.0;
+                let mut sum = nalgebra::Vector2::zeros();
+                let mut wsum: f64 = 0.0;
+                for i in 0..4 {
+                    let (is_stance, sub_fraction) = ph[i];
+                    let w = if is_stance {
+                        let to_lift = (1.0 - sub_fraction) * t_stance;
+                        let since_down = sub_fraction * t_stance;
+                        smooth(1.0 - to_lift / ramp).max(smooth(1.0 - since_down / ramp))
+                    } else {
+                        1.0
+                    };
+                    if w > 0.0 {
+                        let others = (0..4).filter(|&j| j != i).fold(nalgebra::Vector2::zeros(), |a, j| a + feet[j]) / 3.0;
+                        sum += w * gain * (others - all);
+                        wsum += w;
+                    }
+                }
+                sum / wsum.max(1.0)
+            }
+            _ => nalgebra::Vector2::zeros(),
+        };
+        let step = self.cfg.gait.crawl_com_shift_rate_m_s * dt;
+        let d = target - self.com_shift_now;
+        let n = d.norm();
+        self.com_shift_now += if n > step && step > 0.0 { d * (step / n) } else { d };
     }
 
     /// 立ち高さ `h` の運動学に、立ち位置のずらし（[`Self::stance_xy_offset`]）を足したもの。
@@ -1006,9 +1076,10 @@ impl Controller {
             let f = kin.legs()[s].nominal_foot_body;
             // 左（FL, RL）は +y、右（FR, RR）は −y へ広げる。
             let side = if s == 0 || s == 2 { 1.0 } else { -1.0 };
+            // 重心移動は足先を逆向きにずらして入れる（胴体が寄る）。
             nalgebra::Vector3::new(
-                f.x + self.stance_xy_offset[s].x,
-                f.y + self.stance_xy_offset[s].y + side * self.widen_now,
+                f.x + self.stance_xy_offset[s].x - self.com_shift_now.x,
+                f.y + self.stance_xy_offset[s].y + side * self.widen_now - self.com_shift_now.y,
                 f.z,
             )
         });
@@ -3159,6 +3230,38 @@ mod tests {
             let deep = c.clamp_body_height(0.0);
             assert!(deep >= floor - 1e-9, "{shape:?}: 下限 {floor} を割った {deep}");
         }
+    }
+
+    /// **crawl の重心移動**: 既定（0）では何もしない。入れると、上がっている脚の反対側
+    /// （残り 3 脚の足先の重心の向き）へ寄せ、速度 0 で全脚が着けば 0 へ戻す。
+    #[test]
+    fn the_crawl_com_shift_leans_away_from_the_lifted_leg() {
+        let mut c = controller();
+        c.gait_select = GaitSelect::Crawl;
+        c.ramped_v = [0.05, 0.0, 0.0];
+        // FL（0）が遊脚、他は立脚の半ば。
+        c.last_phases = Some([(false, 0.5), (true, 0.5), (true, 0.5), (true, 0.5)]);
+        for _ in 0..1000 {
+            c.update_crawl_com_shift(0.01);
+        }
+        assert_eq!(c.com_shift_now, nalgebra::Vector2::zeros(), "既定では寄せない");
+        c.cfg.gait.crawl_com_shift = 0.5;
+        for _ in 0..1000 {
+            c.update_crawl_com_shift(0.01);
+        }
+        let s = c.com_shift_now;
+        assert!(s.x < -1e-3 && s.y < -1e-3, "FL の反対（後ろ・右）へ寄るはず: {s:?}");
+        // 速さの上限を守る。
+        let before = c.com_shift_now;
+        c.ramped_v = [0.0; 3];
+        c.last_phases = Some([(true, 0.5); 4]);
+        c.update_crawl_com_shift(0.01);
+        let moved = (c.com_shift_now - before).norm();
+        assert!(moved <= c.cfg.gait.crawl_com_shift_rate_m_s * 0.01 + 1e-12, "{moved}");
+        for _ in 0..1000 {
+            c.update_crawl_com_shift(0.01);
+        }
+        assert!(c.com_shift_now.norm() < 1e-9, "止まれば戻る: {:?}", c.com_shift_now);
     }
 
     /// **hip ロールの脚では `min_body_height_m` を読まない**（その脚の屈伸の下限は変わらない）。
