@@ -667,7 +667,13 @@ pub fn run(
     };
 
     let mut next = Instant::now();
-    let mut last_tick = Instant::now();
+    // **1 周期の dt は、いつも制御周期 `period`。** 歩容と目標は 1 周期に `period` ずつ進むので、
+    // WBC の目標速度（Δ目標 / dt）、目標速度の前置き、重力の配り替え、安全ゲートの変化率の上限も
+    // 同じ dt で割る・掛ける。以前は前周期の終わりからの経過時間（往復 + 眠り + WBC 前の計算）を
+    // 使っていたため、WBC が重くて眠りが削れると WBC に渡る dt が 0.2〜1 ms に縮み、遊脚の
+    // 目標速度が最大 25 倍になって前置トルクが上限に張り付いていた（WBC の後の 3 か所は
+    // 求解の時間ぶん長くなり、ほぼ周期どおりだった）。
+    let cycle_dt = period;
     let mut last_status = Instant::now();
     let mut worst_overrun = Duration::ZERO;
     let mut ticks: u64 = 0;
@@ -856,7 +862,8 @@ pub fn run(
                     &measured,
                     &measured_qd,
                     &body,
-                    last_tick.elapsed().as_secs_f64(),
+                    // **制御周期を渡す**（下の `cycle_dt` の説明）。
+                    cycle_dt.as_secs_f64(),
                 )
             });
         // **解が続けて使えなければ歩くのをやめる**（`wbc.reject_stop_s`。次の周期の速度指令から効く）。
@@ -865,7 +872,7 @@ pub fn run(
         // MIT の q̇_d に載せて追従の遅れを消す。最初の周期と、脱力からの復帰は 0。
         let target_qd = {
             let k = cfg.hardware.mit_velocity_feedforward();
-            let dt_now = last_tick.elapsed().as_secs_f64();
+            let dt_now = cycle_dt.as_secs_f64();
             let qd = match (k > 0.0, prev_targets, dt_now > 1e-6) {
                 (true, Some(prev), true) => {
                     let mut v = JointVec::zeros();
@@ -897,7 +904,7 @@ pub fn run(
                 _ => [1.0; 4],
             };
             let blend = cfg.control.gravity_feedforward_blend_s;
-            let step = if blend > 1e-6 { last_tick.elapsed().as_secs_f64() / blend } else { 1.0 };
+            let step = if blend > 1e-6 { cycle_dt.as_secs_f64() / blend } else { 1.0 };
             for i in 0..4 {
                 let d = (want[i] - contact_share[i]).clamp(-step, step);
                 contact_share[i] += d;
@@ -991,7 +998,7 @@ pub fn run(
                 }
             }
         }
-        let verdict = gate.apply(&mut outgoing, &obs, last_tick.elapsed());
+        let verdict = gate.apply(&mut outgoing, &obs, cycle_dt);
         // **丸めたことを黙っていない。** ただし毎周期出すと埋もれるので、
         // 状態が変わったときだけ。可動域や変化率に当たり続けているのは、
         // 歩容か設定のどちらかが機体に合っていないという意味。
@@ -1060,7 +1067,6 @@ pub fn run(
                 verdict,
             });
         }
-        last_tick = Instant::now();
 
         if let Err(e) = plant.exchange(&outgoing, &mut obs) {
             log::error!("実機との往復に失敗: {e}");
