@@ -551,6 +551,19 @@ pub struct WbcConfig {
     /// 考える。keel は膝に約 19.6 N·m 要るので、制御周期 5 ms なら
     /// `19.6 / 0.005 ≈ 4000`。機体の大きさで変わるので既定は無効。
     pub max_torque_rate_nm_s: f64,
+    /// **WBC が入るときに前置トルクを 0 から満載まで上げる時間** [s]。`0` で無効（従来どおり）。
+    ///
+    /// WBC は歩容に入った周期（と実行中の要求で入れた周期）から解き始め、
+    /// その周期に自重ぶんの τ_ff が丸ごと乗る。それまでの立ち姿勢は PD だけで
+    /// 持っていて、kp が低い機体ほど自重で沈んでいるので、**入った瞬間に
+    /// 胴が沈んだぶん持ち上がり、行き過ぎて揺れる**。[`Self::max_torque_rate_nm_s`]
+    /// を下げても入りは鈍るが、歩いている間の踏み替えまで鈍って姿勢が崩れる。
+    ///
+    /// ここでは入った瞬間からこの時間をかけて τ_ff に 0 → 1 の倍率を線形に掛ける
+    /// （足りないぶんは PD が持つので、沈んだ立ち姿勢から連続に渡る）。位置・
+    /// インピーダンスの出力だけに効く — トルク出力は PD を持たないので倍率を
+    /// 掛けない。抜けるときは従来どおり（τ_ff はその周期に消える）。範囲 [0, 5]。
+    pub engage_ramp_s: f64,
     /// **解を採用する前に物理で検算するか。** 既定は有効。
     ///
     /// 階層 QP（HoQP）は優先度 0 の不等式を最小二乗で解くので、**拘束集合の
@@ -867,6 +880,7 @@ impl Default for WbcConfig {
             torque_constant_nm_per_a: None,
             max_torque_nm_by_joint: None,
             max_torque_rate_nm_s: 0.0,
+            engage_ramp_s: 0.0,
             solution_check: true,
             check_grf_min_frac: 0.2,
             check_grf_max_frac: 3.0,
@@ -1021,6 +1035,9 @@ impl WbcConfig {
         }
         if self.velocity_track_kp < 0.0 {
             return Err("wbc.velocity_track_kp は 0 以上が必要です".into());
+        }
+        if !(0.0..=5.0).contains(&self.engage_ramp_s) {
+            return Err(format!("wbc.engage_ramp_s = {} は 0〜5 s で（0 で無効）", self.engage_ramp_s));
         }
         Ok(())
     }

@@ -1260,6 +1260,10 @@ pub struct WbcRunner {
     active: bool,
     /// Plant が扱えない出力を要求されたことを 1 度だけ言うためのフラグ。
     warned_unsupported: Option<WbcOutput>,
+    /// 入るときに τ_ff を上げる時間 [s]（[`WbcConfig::engage_ramp_s`]）。
+    engage_ramp_s: f64,
+    /// いまの倍率 0〜1。入った周期に 0 から始まる。
+    engage: f64,
 }
 
 impl WbcRunner {
@@ -1281,6 +1285,8 @@ impl WbcRunner {
         Ok(Some(Self {
             layer,
             was_active: false,
+            engage_ramp_s: cfg.engage_ramp_s,
+            engage: 0.0,
             active: true,
             warned_unsupported: None,
         }))
@@ -1293,6 +1299,8 @@ impl WbcRunner {
             Ok(layer) => Some(Self {
                 layer,
                 was_active: false,
+                engage_ramp_s: cfg.engage_ramp_s,
+                engage: 0.0,
                 active: false,
                 warned_unsupported: None,
             }),
@@ -1404,9 +1412,10 @@ impl WbcRunner {
             }
             return None;
         }
+        self.engage = engage_step(self.engage, self.was_active, self.engage_ramp_s, dt);
         self.was_active = true;
         let imu = obs.imu;
-        let plan = self.layer.solve(&WbcObservation {
+        let mut plan = self.layer.solve(&WbcObservation {
             measured_q,
             measured_qd,
             target_q: &out.targets,
@@ -1424,7 +1433,33 @@ impl WbcRunner {
             contact_weighted: out.contact_weighted,
             dt,
         });
+        scale_feedforward(&mut plan, self.engage);
         Some(plan)
+    }
+}
+
+/// 入るときの τ_ff の倍率（[`WbcConfig::engage_ramp_s`]）。入った周期
+/// （`was_active` が偽）は 0、そこから `dt / ramp_s` ずつ 1 まで。`ramp_s` が 0 なら常に 1。
+fn engage_step(prev: f64, was_active: bool, ramp_s: f64, dt: f64) -> f64 {
+    if ramp_s <= 0.0 {
+        1.0
+    } else if was_active {
+        (prev + dt / ramp_s).min(1.0)
+    } else {
+        0.0
+    }
+}
+
+/// τ_ff に倍率を掛ける。**トルク出力には掛けない**（PD が無いので、
+/// 足りないぶんを持つものがいない）。
+fn scale_feedforward(plan: &mut WbcPlan, k: f64) {
+    if k >= 1.0 || plan.mode == misa_core::ControlMode::Torque {
+        return;
+    }
+    for leg in plan.legs.iter_mut() {
+        for axis in leg.iter_mut() {
+            axis.torque_nm *= k;
+        }
     }
 }
 
@@ -1964,6 +1999,29 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// **入るときの τ_ff は 0 から満載まで線形に上がる**（`engage_ramp_s`）。
+    /// 目標角には触らず、トルク出力には掛けない。
+    #[test]
+    fn entering_ramps_the_feedforward_in_and_leaves_torque_output_alone() {
+        // 入った周期は 0、1 s で満載、そこで止まる。0 s なら最初から満載。
+        let mut k = engage_step(0.7, false, 1.0, 0.25);
+        assert_eq!(k, 0.0);
+        for want in [0.25, 0.5, 0.75, 1.0, 1.0] {
+            k = engage_step(k, true, 1.0, 0.25);
+            assert!((k - want).abs() < 1e-12, "{k} != {want}");
+        }
+        assert_eq!(engage_step(0.0, false, 0.0, 0.005), 1.0);
+        let axis = AxisPlan { position_rad: 0.4, velocity_rad_s: 0.1, torque_nm: 20.0 };
+        let plan = |mode| WbcPlan { mode, legs: [[axis; 3]; 4], status: WbcStatus::default() };
+        let mut pos = plan(misa_core::ControlMode::Position);
+        scale_feedforward(&mut pos, 0.25);
+        assert_eq!(pos.legs[3][2].torque_nm, 5.0);
+        assert_eq!(pos.legs[3][2].position_rad, 0.4, "目標角まで変わっている");
+        let mut tq = plan(misa_core::ControlMode::Torque);
+        scale_feedforward(&mut tq, 0.25);
+        assert_eq!(tq.legs[3][2].torque_nm, 20.0, "トルク出力に倍率が掛かっている");
     }
 
     /// **抜けて入り直したら参照は歩容の目標から張り直す。** 前の目標を
