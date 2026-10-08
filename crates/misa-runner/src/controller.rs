@@ -1077,9 +1077,12 @@ impl Controller {
                     nalgebra::Vector2::new(f.x + self.stance_xy_offset[s].x, f.y + self.stance_xy_offset[s].y)
                 });
                 let all = feet.iter().fold(nalgebra::Vector2::zeros(), |a, f| a + f) / 4.0;
+                // 前後・左右の倍率（`crawl_com_shift_axes`）。`[0, 1]` で左右にだけ寄せる。
+                let [ax, ay] = self.cfg.gait.crawl_com_shift_axes;
                 let shift = |i: usize| {
                     let others = (0..4).filter(|&j| j != i).fold(nalgebra::Vector2::zeros(), |a, j| a + feet[j]) / 3.0;
-                    gain * (others - all)
+                    let d = gain * (others - all);
+                    nalgebra::Vector2::new(d.x * ax, d.y * ay)
                 };
                 // **次に上がる脚（上がっている脚）を優先する。** 以前は「離地前の脚」と「着地後の脚」を
                 // 重みで平均していたが、着地した脚と次に上がる脚が対角だと寄せる向きが逆で打ち消し合い、
@@ -3470,6 +3473,34 @@ mod tests {
             c.update_crawl_com_shift(0.01);
         }
         assert!(c.com_shift_now.norm() < 1e-9, "止まれば戻る: {:?}", c.com_shift_now);
+    }
+
+    /// **`crawl_com_shift_axes = [0, 1]` は左右にだけ寄せる**（胴体の前後は指令の速さのまま）。
+    #[test]
+    fn the_crawl_com_shift_axes_limit_the_shift_to_one_side() {
+        let mut c = controller();
+        c.gait_select = GaitSelect::Crawl;
+        c.ramped_v = [0.05, 0.0, 0.0];
+        c.last_phases = Some([(false, 0.5), (true, 0.5), (true, 0.5), (true, 0.5)]);
+        c.cfg.gait.crawl_com_shift = 0.5;
+        c.cfg.gait.crawl_com_shift_axes = [0.0, 1.0];
+        for _ in 0..1000 {
+            c.update_crawl_com_shift(0.01);
+        }
+        let s = c.com_shift_now;
+        assert!(s.x.abs() < 1e-12, "前後には寄せない: {s:?}");
+        assert!(s.y < -1e-3, "FL の反対（右）へ寄るはず: {s:?}");
+        // 既定（[1, 1]）と左右の量は同じ。
+        let mut d = controller();
+        d.gait_select = GaitSelect::Crawl;
+        d.ramped_v = [0.05, 0.0, 0.0];
+        d.last_phases = c.last_phases;
+        d.cfg.gait.crawl_com_shift = 0.5;
+        for _ in 0..1000 {
+            d.update_crawl_com_shift(0.01);
+        }
+        assert!((d.com_shift_now.y - s.y).abs() < 1e-9, "{:?} vs {s:?}", d.com_shift_now);
+        assert_eq!(AppConfig::default().gait.crawl_com_shift_axes, [1.0, 1.0]);
     }
 
     /// **crawl の歩き出しは、重心を寄せ終わってから最初の脚を上げる。**

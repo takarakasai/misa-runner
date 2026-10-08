@@ -2232,6 +2232,11 @@ pub struct GaitTuning {
     /// 重心移動の速さの上限 [m/s]。
     #[serde(default = "default_crawl_com_shift_rate")]
     pub crawl_com_shift_rate_m_s: f64,
+    /// 重心移動の前後（x）・左右（y）それぞれの倍率 `[x, y]`。**既定 `[1, 1]`**（従来どおり）。
+    /// `[0, 1]` で左右にだけ寄せる: 胴体の前後は指令の速さのまま進み、行ったり戻ったりしない
+    /// （その分、`crawl_com_shift` を大きくして左右の寄せで余裕を作る）。
+    #[serde(default = "default_crawl_com_shift_axes")]
+    pub crawl_com_shift_axes: [f64; 2],
     /// 1 歩の最大歩幅 [m]。指定が無ければ `quadruped-gait` のプリセット値
     /// （crawl 0.06 / walk 0.08 / trot 0.10）。
     ///
@@ -2323,6 +2328,10 @@ fn default_body_attitude_tau_s() -> f64 {
 
 fn default_crawl_com_shift_rate() -> f64 {
     0.1
+}
+
+fn default_crawl_com_shift_axes() -> [f64; 2] {
+    [1.0, 1.0]
 }
 
 fn default_height_range() -> f64 {
@@ -2419,6 +2428,7 @@ impl Default for GaitTuning {
             crawl_com_shift: 0.0,
             crawl_com_shift_ramp_s: None,
             crawl_com_shift_rate_m_s: default_crawl_com_shift_rate(),
+            crawl_com_shift_axes: default_crawl_com_shift_axes(),
             step_length_m: None,
         }
     }
