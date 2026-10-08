@@ -1907,7 +1907,7 @@ dependencies = [
 [[package]]
 name = "legged-estimation"
 version = "0.1.0"
-source = "git+https://github.com/takarakasai/quadruped-gait.git#be600c075a10c4bce99447f1790c9b83f93b39fa"
+source = "git+https://github.com/takarakasai/quadruped-gait.git#b7cfed154c6b04f8cd8bf0d6f583eb26036ffdbb"
 dependencies = [
  "nalgebra",
  "quadruped-gait",
@@ -2897,7 +2897,7 @@ dependencies = [
 [[package]]
 name = "quadruped-gait"
 version = "0.1.0"
-source = "git+https://github.com/takarakasai/quadruped-gait.git#be600c075a10c4bce99447f1790c9b83f93b39fa"
+source = "git+https://github.com/takarakasai/quadruped-gait.git#b7cfed154c6b04f8cd8bf0d6f583eb26036ffdbb"
 dependencies = [
  "clarabel",
  "log",
