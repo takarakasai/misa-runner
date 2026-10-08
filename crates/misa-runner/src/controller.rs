@@ -215,6 +215,8 @@ pub struct Controller {
     /// （[`crate::robot::Robot::deepest_level_height_m`]）。
     /// 膝の向きが変わると変わるので、反転のたびに取り直す。
     deepest_level_m: f64,
+    /// 胴体高さを下限で丸めたことを言ったか（下がり切るたびに 1 回だけ言うため）。
+    body_floor_reported: std::cell::Cell<bool>,
     /// いま効いている立ち幅の広げ量 [m]（片側）。目標へ一次遅れで寄せる。
     widen_now: f64,
     /// 最後に運動学へ渡した広げ量。変わったときだけ差し替える。
@@ -336,6 +338,7 @@ impl Controller {
             world_position: None,
             hold_target: None,
             deepest_level_m: 0.0,
+            body_floor_reported: std::cell::Cell::new(false),
             widen_now: 0.0,
             applied_widen: 0.0,
             observed_omega_world: nalgebra::Vector3::zeros(),
@@ -1105,8 +1108,48 @@ impl Controller {
     /// （[`crate::robot::Robot::deepest_level_height_m`]）。
     fn clamp_body_height(&self, h: f64) -> f64 {
         let leg = self.robot.kin.fl.upper_leg_m + self.robot.kin.fl.lower_leg_m;
-        let floor = self.deepest_level_m.max(0.3 * leg);
+        let floor = self.body_height_floor_m();
+        // **丸めたら言う（下がり切るたびに 1 回）。** 指令した深さまで下がらないのに
+        // 何も出ないと、操縦者には「効いていない」のか「ここが下限」なのか分からない。
+        let clamped = h < floor - 1e-6;
+        if clamped && !self.body_floor_reported.get() {
+            log::info!("胴体高さ {h:.3} m は下限 {floor:.3} m で止めます（{}）", self.body_height_floor_source());
+        }
+        self.body_floor_reported.set(clamped);
         h.clamp(floor, 0.95 * leg)
+    }
+
+    /// 屈伸の下限 [m]（足先の点から胴体原点までの高さ。`gait.stance_height_m` と同じ量）。
+    ///
+    /// **脚の形で決め方が違う。**
+    /// - hip ロール → thigh / calf ピッチ: 可動域から決まる下限と、
+    ///   脚の長さ（L1 + L2）の 30 % の浅いほう（従来どおり）。足先は hip のほぼ
+    ///   真下にあるので、脚の長さの 30 % は「脚を畳み切る手前」の目安になる。
+    /// - hip ヨー → thigh / calf ピッチ: 足先が hip から水平に離れて
+    ///   いる（例えば 0.24 m）ので、足先の深さと脚の畳み具合は結び付かない。30 % の
+    ///   目安だとその脚は 0.13 m で止まり、可動域にはまだ 8 cm 余裕があった。
+    ///   代わりに可動域から決まる下限と `gait.min_body_height_m`（胴の下面と床の
+    ///   隙間から決める）の浅いほう。`min_body_height_m` を書いていなければ
+    ///   従来の 30 % を使う（何も書かないプロファイルは変わらない）。
+    fn body_height_floor_m(&self) -> f64 {
+        let leg = self.robot.kin.fl.upper_leg_m + self.robot.kin.fl.lower_leg_m;
+        let ypp = matches!(self.robot.kin.fl.topology, quadruped_gait::LegTopology::YawPitchPitch { .. });
+        match (ypp, self.cfg.gait.min_body_height_m) {
+            (true, Some(min)) => self.deepest_level_m.max(min),
+            _ => self.deepest_level_m.max(0.3 * leg),
+        }
+    }
+
+    /// 下限を決めたのはどれか（ログ用）。
+    fn body_height_floor_source(&self) -> &'static str {
+        let floor = self.body_height_floor_m();
+        if (floor - self.deepest_level_m).abs() < 1e-9 {
+            "可動域"
+        } else if self.cfg.gait.min_body_height_m.is_some_and(|m| (floor - m).abs() < 1e-9) {
+            "gait.min_body_height_m"
+        } else {
+            "脚の長さの 30 %"
+        }
     }
 
     /// 膝の向きに応じた下限を取り直す。**反転のたびに呼ぶ。**
@@ -3115,6 +3158,40 @@ mod tests {
             // 下限より下は指せない。
             let deep = c.clamp_body_height(0.0);
             assert!(deep >= floor - 1e-9, "{shape:?}: 下限 {floor} を割った {deep}");
+        }
+    }
+
+    /// **hip ロールの脚では `min_body_height_m` を読まない**（その脚の屈伸の下限は変わらない）。
+    #[test]
+    fn a_roll_leg_keeps_the_thirty_percent_floor() {
+        let mut c = controller();
+        let leg = c.robot.kin.fl.upper_leg_m + c.robot.kin.fl.lower_leg_m;
+        let before = c.clamp_body_height(0.0);
+        c.cfg.gait.min_body_height_m = Some(0.01);
+        assert_eq!(c.clamp_body_height(0.0), before);
+        assert!(before >= 0.3 * leg - 1e-12);
+    }
+
+    /// **hip ヨーの脚では、可動域の下限と `min_body_height_m` の浅いほうで止める。**
+    /// 脚の長さの 30 % は使わない（書いていなければ従来どおり）。脚の形だけを
+    /// 差し替えて下限の決め方を見る（運動学そのものは同梱の testquad のまま）。
+    #[test]
+    fn a_yaw_leg_stops_at_the_profile_floor_or_the_joint_range() {
+        let mut c = controller();
+        let leg = c.robot.kin.fl.upper_leg_m + c.robot.kin.fl.lower_leg_m;
+        c.robot.kin.fl.topology = quadruped_gait::LegTopology::YawPitchPitch {
+            radial_sign: 1.0,
+            hip_to_thigh_m: 0.12,
+            foot_tilt_rad: 0.0,
+        };
+        // 書いていなければ従来の 30 %。
+        assert!((c.clamp_body_height(0.0) - c.deepest_level_m.max(0.3 * leg)).abs() < 1e-12);
+        // 30 % より浅い所でも深い所でも、プロファイルの値が効く（可動域より深くはならない）。
+        for min in [0.1 * leg, 0.5 * leg] {
+            c.cfg.gait.min_body_height_m = Some(min);
+            let want = c.deepest_level_m.max(min);
+            assert!((c.clamp_body_height(0.0) - want).abs() < 1e-12, "min {min}");
+            assert_eq!(c.clamp_body_height(want + 0.01), want + 0.01, "下限より上は素通し");
         }
     }
 

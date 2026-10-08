@@ -1597,6 +1597,14 @@ pub struct GaitTuning {
     /// プロポで胴体高さを動かせる幅 (m)。`stance_height_m ± この値`。
     #[serde(default = "default_height_range")]
     pub height_range_m: f64,
+    /// **屈伸の下限 [m]**（足先の点から胴体原点までの高さ。`stance_height_m` と同じ量）。
+    ///
+    /// **hip ヨーの脚だけで効く。** その脚では、可動域から決まる下限と
+    /// これの浅いほうで止める（書かなければ従来どおり脚の長さの 30 %）。胴の下面と
+    /// 床の隙間から決めること — 可動域の下限は胴が床に着くかを知らない。
+    /// hip ロールの脚では読まない（`Controller::body_height_floor_m`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_body_height_m: Option<f64>,
     /// Crawl を `LinearCrawl`（胴体を +X 直線に載せる専用プランナ）で走らせる。
     ///
     /// **これを true にすると横移動と旋回の指令が効かなくなる**（LinearCrawl は
@@ -2208,6 +2216,7 @@ impl Default for GaitTuning {
             max_vy_m_s: default_max_vy(),
             max_wz_rad_s: default_max_wz(),
             height_range_m: default_height_range(),
+            min_body_height_m: None,
             crawl_use_linear: false,
             controller: GaitControllerKind::default(),
             mpc_horizon_steps: default_mpc_horizon_steps(),
