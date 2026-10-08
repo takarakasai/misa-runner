@@ -228,6 +228,14 @@ pub struct Controller {
     applied_com_shift: nalgebra::Vector2<f64>,
     /// 直前の周期の歩容の位相（重心移動が、どの脚がいつ上がるかを知るため）。
     last_phases: Option<[(bool, f64); 4]>,
+    /// 重心移動の寄せる先（[`Self::update_crawl_com_shift`] が最後に求めたもの）。
+    com_shift_target: nalgebra::Vector2<f64>,
+    /// **歩き出しを止めて、重心を先に寄せている**（[`Self::crawl_start_gate`]）。
+    crawl_start_hold: bool,
+    /// 歩き出しの 1 周期目（位相を読むためだけに歩容を進めた）。
+    crawl_start_probe: bool,
+    /// その 1 周期で読んだ位相。止めている間は歩容が全脚を「立脚の始め」と言うので、こちらを使う。
+    crawl_start_phases: Option<[(bool, f64); 4]>,
     observed_omega_world: nalgebra::Vector3<f64>,
     /// 直近の歩容出力から取った胴体姿勢と接地。可視化にだけ使う。
     ///
@@ -351,6 +359,10 @@ impl Controller {
             com_shift_now: nalgebra::Vector2::zeros(),
             applied_com_shift: nalgebra::Vector2::zeros(),
             last_phases: None,
+            com_shift_target: nalgebra::Vector2::zeros(),
+            crawl_start_hold: false,
+            crawl_start_probe: false,
+            crawl_start_phases: None,
             observed_omega_world: nalgebra::Vector3::zeros(),
             body_view: BodyView::default(),
             contact_weight: [0.0; 4],
@@ -773,6 +785,7 @@ impl Controller {
             // 起立中は歩容を止める（速度ゼロ = 接地したまま）。
             _ => [0.0; 3],
         };
+        let want = self.crawl_start_gate(want);
         let v = self.ramp_velocity(want, dt);
         self.apply_gait_tune(&cmd.gait_tune);
         self.gait.set_velocity_cmd(velocity_cmd(v[0], v[1], v[2]));
@@ -1020,14 +1033,23 @@ impl Controller {
     /// `gait.crawl_com_shift`（三角形の重心までの割合、0 で無効 = 従来どおり）だけ寄せる。
     ///
     /// 寄せる先は、脚 i が上がる前後で「i 以外の 3 脚の足先の重心 − 4 脚の足先の重心」。
-    /// 脚 i の重みは、離地の `crawl_com_shift_ramp_s` 前から 0 → 1、遊脚中は 1、着地から
-    /// 同じ時間で 1 → 0（3 次の滑らかな曲線）。重みで平均し、`crawl_com_shift_rate_m_s` で
-    /// 速さを丸める。足先の基準位置を逆向きにずらして入れる（[`Self::stance_kinematics_with_offset`]）
+    /// 上がっている脚があればその脚の分、無ければ次に上がる脚の分を離地の
+    /// `crawl_com_shift_ramp_s` 前から 0 → 1 で入れ（3 次の滑らかな曲線）、残りで直前に着いた脚の
+    /// 分を着地から同じ時間で抜く。`crawl_com_shift_rate_m_s` で速さを丸める。歩き出しで離地までに
+    /// 寄せきれないときは [`Self::crawl_start_gate`] が歩容を止めて待つ。
+    ///
+    /// **歩き続けている間は待たない。** crawl で続けて上がる 2 脚は対角なので、4 脚で立つ間に
+    /// 重心は対角線をまたいで反対側へ移る。その時間（周期 × (duty − 0.75)）に移りきれる割合・速さに
+    /// すること。MuJoCo（周期 6 s、遅れ 25 ms）: duty 0.85 / 割合 0.15 / 0.1 m/s で全離地の余裕
+    /// +17 mm 以上。duty 0.8（4 脚の時間 0.3 s）では割合・速さをどう選んでも +10 mm に届かない。足先の基準位置を逆向きにずらして入れる（[`Self::stance_kinematics_with_offset`]）
     /// — 着いている足は動けないので、胴体のほうが寄る。速度 0 で全脚が着いていれば 0 へ戻す。
     fn update_crawl_com_shift(&mut self, dt: f64) {
         let gain = self.cfg.gait.crawl_com_shift;
-        let target = match (self.last_phases, gain > 0.0 && self.gait_select == GaitSelect::Crawl) {
-            (Some(ph), true) if !(self.ramped_v.iter().all(|v| *v == 0.0) && ph.iter().all(|p| p.0)) => {
+        let phases = if self.crawl_start_hold { self.crawl_start_phases } else { self.last_phases };
+        let target = match (phases, gain > 0.0 && self.gait_select == GaitSelect::Crawl) {
+            (Some(ph), true)
+                if self.crawl_start_hold || !(self.ramped_v.iter().all(|v| *v == 0.0) && ph.iter().all(|p| p.0)) =>
+            {
                 let duty = self.gait_duty.clamp(0.05, 0.99);
                 let t_stance = self.gait_cycle_s * duty;
                 let t_swing = self.gait_cycle_s * (1.0 - duty);
@@ -1042,31 +1064,99 @@ impl Controller {
                     nalgebra::Vector2::new(f.x + self.stance_xy_offset[s].x, f.y + self.stance_xy_offset[s].y)
                 });
                 let all = feet.iter().fold(nalgebra::Vector2::zeros(), |a, f| a + f) / 4.0;
-                let mut sum = nalgebra::Vector2::zeros();
-                let mut wsum: f64 = 0.0;
-                for i in 0..4 {
-                    let (is_stance, sub_fraction) = ph[i];
-                    let w = if is_stance {
-                        let to_lift = (1.0 - sub_fraction) * t_stance;
-                        let since_down = sub_fraction * t_stance;
-                        smooth(1.0 - to_lift / ramp).max(smooth(1.0 - since_down / ramp))
-                    } else {
-                        1.0
-                    };
-                    if w > 0.0 {
-                        let others = (0..4).filter(|&j| j != i).fold(nalgebra::Vector2::zeros(), |a, j| a + feet[j]) / 3.0;
-                        sum += w * gain * (others - all);
-                        wsum += w;
+                let shift = |i: usize| {
+                    let others = (0..4).filter(|&j| j != i).fold(nalgebra::Vector2::zeros(), |a, j| a + feet[j]) / 3.0;
+                    gain * (others - all)
+                };
+                // **次に上がる脚（上がっている脚）を優先する。** 以前は「離地前の脚」と「着地後の脚」を
+                // 重みで平均していたが、着地した脚と次に上がる脚が対角だと寄せる向きが逆で打ち消し合い、
+                // 次の脚が上がる瞬間に重心が対角線の上（3 脚の三角形の縁）に残った（実機
+                // 2026-12-07、三角形の 1.9 mm 外）。いまは、上がっている脚があればその脚の分を、無ければ
+                // 次に上がる脚の分を離地の `ramp` 前から入れ、その残りで、直前に着いた脚の分を着地から
+                // `ramp` かけて抜く。
+                let swing = (0..4).find(|&i| !ph[i].0);
+                match swing {
+                    Some(j) => shift(j),
+                    None => {
+                        let (j, to_lift) = (0..4)
+                            .map(|i| (i, (1.0 - ph[i].1) * t_stance))
+                            .fold((0, f64::INFINITY), |a, b| if b.1 < a.1 { b } else { a });
+                        let (i, since_down) = (0..4)
+                            .map(|i| (i, ph[i].1 * t_stance))
+                            .fold((0, f64::INFINITY), |a, b| if b.1 < a.1 { b } else { a });
+                        let a = smooth(1.0 - to_lift / ramp);
+                        let b = smooth(1.0 - since_down / ramp);
+                        a * shift(j) + (1.0 - a) * b * shift(i)
                     }
                 }
-                sum / wsum.max(1.0)
             }
             _ => nalgebra::Vector2::zeros(),
         };
+        self.com_shift_target = target;
         let step = self.cfg.gait.crawl_com_shift_rate_m_s * dt;
         let d = target - self.com_shift_now;
         let n = d.norm();
         self.com_shift_now += if n > step && step > 0.0 { d * (step / n) } else { d };
+    }
+
+    /// **crawl の歩き出しは、重心を寄せ終わってから。**
+    ///
+    /// 重心移動は「離地の `crawl_com_shift_ramp_s` 前から寄せる」が、止まっている間は位相が
+    /// 凍っているので、歩き出した瞬間に次の離地がもう目の前ということがある。実機
+    /// （2026-12-07）では歩き出しから 0.27 s で後脚が上がり、重心は 2.6 mm しか寄らず、3 脚の
+    /// 三角形の 1.9 mm 外のまま、いちばん荷重の大きい脚を上げた。胴が上げた脚の側へ倒れ、WBC が
+    /// それを支えようとして後脚の τ が 0.15 s で上限（157 N·m）まで振り切れた。
+    ///
+    /// なので、全脚が着いて止まっているところから歩き出すときは、
+    /// 1. **1 周期だけ歩容を進めて位相を読む**（止まっている間の歩容は全脚を「立脚の始め」と
+    ///    言うので、次にどの脚がいつ上がるかはこうしないと分からない）。
+    /// 2. **歩容へ渡す速度を 0 に戻して止め**、読んだ位相で求めた寄せる先へ重心が届くのを待つ
+    ///    （1 mm 以内）。歩容の位相は凍ったままなので、離地は近づかない。
+    /// 3. 届いたら速度を渡す。寄せる先が 0（次の離地がまだ十分先）ならすぐ渡す。
+    ///
+    /// 重心移動が無効（`crawl_com_shift` = 0）か crawl でなければ何もしない。途中で速度の要求が
+    /// 0 に戻れば取りやめる（寄せた重心は従来どおり 0 へ戻る）。
+    fn crawl_start_gate(&mut self, want: [f64; 3]) -> [f64; 3] {
+        let on = self.cfg.gait.crawl_com_shift > 0.0 && self.gait_select == GaitSelect::Crawl;
+        let asked = want.iter().any(|v| *v != 0.0);
+        if !(on && asked) {
+            self.crawl_start_hold = false;
+            self.crawl_start_probe = false;
+            self.crawl_start_phases = None;
+            return want;
+        }
+        if self.crawl_start_hold {
+            self.ramped_v = [0.0; 3];
+            if (self.com_shift_target - self.com_shift_now).norm() > 1e-3 {
+                return [0.0; 3];
+            }
+            log::info!("crawl: 重心を寄せ終わりました。歩き出します");
+            self.crawl_start_hold = false;
+            self.crawl_start_phases = None;
+            return want;
+        }
+        if self.crawl_start_probe {
+            // 前の周期に 1 度だけ歩容を進めたので、last_phases は本当の位相。
+            self.crawl_start_probe = false;
+            // **遊脚の途中で凍っていたら止めない。** 止まる要求が着地待ち（`stop_settle_s`）の
+            // 時間切れで止まると、脚が上がった位相のまま凍る。ここで止めると、その脚を接地の
+            // 位置へ一気に戻すことになる。上がりたて（1 周期ぶん、5 % 未満）は止めてよい。
+            let mid_swing = self.last_phases.map_or(false, |ph| ph.iter().any(|p| !p.0 && p.1 > 0.05));
+            if mid_swing {
+                return want;
+            }
+            self.crawl_start_phases = self.last_phases;
+            self.crawl_start_hold = true;
+            self.ramped_v = [0.0; 3];
+            log::info!("crawl: 歩き出す前に重心を 3 脚の三角形の内側へ寄せます");
+            return [0.0; 3];
+        }
+        let standing = self.ramped_v.iter().all(|v| *v == 0.0)
+            && self.last_phases.map_or(true, |ph| ph.iter().all(|p| p.0));
+        if standing {
+            self.crawl_start_probe = true;
+        }
+        want
     }
 
     /// 立ち高さ `h` の運動学に、立ち位置のずらし（[`Self::stance_xy_offset`]）を足したもの。
@@ -3313,6 +3403,69 @@ mod tests {
             c.update_crawl_com_shift(0.01);
         }
         assert!(c.com_shift_now.norm() < 1e-9, "止まれば戻る: {:?}", c.com_shift_now);
+    }
+
+    /// **crawl の歩き出しは、重心を寄せ終わってから最初の脚を上げる。**
+    ///
+    /// 止まっている間は位相が凍っているので、歩き出した瞬間に次の離地が目の前のことがある。
+    /// 寄せきる前に上げると、3 脚の三角形の外に重心があるまま脚を上げる（実機、
+    /// 2026-12-07: 歩き出しから 0.27 s で離地、重心は 2.6 mm しか寄らず、後脚の τ が上限まで）。
+    #[test]
+    fn a_crawl_start_shifts_the_body_before_the_first_leg_lifts() {
+        let dt = 0.005;
+        let mut cfg = AppConfig::default();
+        cfg.gait.crawl_com_shift = 0.3;
+        cfg.gait.crawl_com_shift_ramp_s = Some(1.5);
+        cfg.gait.crawl_com_shift_rate_m_s = 0.05;
+        cfg.gait.crawl_cycle_s = Some(6.0);
+        cfg.gait.crawl_duty = Some(0.8);
+        // 遊脚 1.2 s が着くまで待って止まる（keel_r2.toml と同じ）。
+        cfg.gait.stop_settle_s = 2.5;
+        let robot = Robot::load(&test_model_path(), &cfg.control.kinematics_pose).unwrap();
+        let mut c = Controller::new(robot, cfg);
+        let stand = cmd(ModeRequest::Walk);
+        run_until(&mut c, &stand, State::Active, 20.0);
+        for _ in 0..200 {
+            c.tick(&stand, &JointVec::zeros(), imu(), dt);
+        }
+        let mut go = stand.clone();
+        go.velocity.vx_m_s = 0.004;
+        let mut walked = 0.0;
+        // 何度か止めて歩き出す（位相の凍る場所が毎回違う）。
+        for round in 0..4 {
+            let mut lifted = false;
+            for k in 0..((8.0 / dt) as usize) {
+                c.tick(&go, &JointVec::zeros(), imu(), dt);
+                let ph = c.last_phases.unwrap();
+                // 1 周期目は位相を読むためだけに進めた周期（次の周期で止めて全脚接地に戻る）。
+                // 離地の直前で凍っていれば、ここで 1 周期ぶん（足先 0.4 % ぶん）だけ遊脚になる。
+                if k == 0 {
+                    continue;
+                }
+                if let Some(i) = (0..4).find(|&i| !ph[i].0) {
+                    let now = c.com_shift_now;
+                    let gap = (c.com_shift_target - now).norm();
+                    assert!(
+                        gap < 2e-3 && now.norm() > 5e-3,
+                        "round {round}: 脚 {i} が {:.2} s で上がったとき 重心移動 {now:?}、寄せる先まで {gap:.4} m",
+                        k as f64 * dt
+                    );
+                    walked += k as f64 * dt;
+                    lifted = true;
+                    break;
+                }
+            }
+            assert!(lifted, "round {round}: 8 s 待っても脚が上がらない");
+            // 少し歩いてから止める（stop_settle で着地を待って止まる）。
+            for _ in 0..((0.7 + 0.5 * round as f64) / dt) as usize {
+                c.tick(&go, &JointVec::zeros(), imu(), dt);
+            }
+            for _ in 0..((6.0) / dt) as usize {
+                c.tick(&stand, &JointVec::zeros(), imu(), dt);
+            }
+            assert!(c.ramped_v.iter().all(|v| *v == 0.0), "round {round}: 止まらない");
+        }
+        assert!(walked > 0.0);
     }
 
     /// **hip ロールの脚では `min_body_height_m` を読まない**（その脚の屈伸の下限は変わらない）。
