@@ -7,7 +7,7 @@
 use std::time::{Duration, Instant};
 
 use misa_hal::imu::ImuSample;
-use misa_hal::joint::JOINT_NAMES;
+use misa_hal::joint::joint_names;
 
 use crate::config::AppConfig;
 use crate::controller::{Controller, State};
@@ -227,7 +227,7 @@ pub fn run(cfg: &AppConfig, cli: &Cli) -> Result<(), String> {
     {
         let mut over: Vec<String> = Vec::new();
         println!("\n歩容が要求する目標の変化率と、安全ゲートの上限 [rad/s]");
-        for (leg, names) in JOINT_NAMES.iter().enumerate() {
+        for (leg, names) in joint_names().iter().enumerate() {
             let mut line = String::new();
             for (k, jn) in names.iter().enumerate() {
                 let i = leg * 3 + k;
@@ -302,7 +302,7 @@ fn open_viz(cfg: &VizConfig) -> Result<Option<viz::Publisher>, String> {
 
 fn header() -> String {
     let mut s = String::new();
-    for names in JOINT_NAMES.iter() {
+    for names in joint_names().iter() {
         s.push_str(&format!("{:<21}", &names[0][..2]));
     }
     s

@@ -46,7 +46,7 @@ impl LegSlot {
 /// 脚内の関節種別。RS485 のモータ id 1,2,3 に対応する既定の並び。
 pub const LEG_JOINT_KINDS: [&str; 3] = ["hip", "thigh", "calf"];
 
-/// 12 個の脚関節名を `[leg][kind]` で引ける表。
+/// 12 個の脚関節名の**既定**（`[leg][kind]`）。いま効いている表は [`joint_names`]。
 pub const JOINT_NAMES: [[&str; 3]; 4] = [
     ["FL_hip_joint", "FL_thigh_joint", "FL_calf_joint"],
     ["FR_hip_joint", "FR_thigh_joint", "FR_calf_joint"],
@@ -54,13 +54,54 @@ pub const JOINT_NAMES: [[&str; 3]; 4] = [
     ["RR_hip_joint", "RR_thigh_joint", "RR_calf_joint"],
 ];
 
+/// プロファイルが選んだ脚関節名（[`set_joint_names`]）。未設定なら [`JOINT_NAMES`]。
+static SELECTED: std::sync::OnceLock<[[&'static str; 3]; 4]> = std::sync::OnceLock::new();
+
+/// いま効いている 12 個の脚関節名（`[leg][kind]`）。
+///
+/// **機体ごとに違う。** hip ロールの脚の機体は `FL_hip_joint` …、hip ヨーの脚の機体（例）は
+/// `FL_hip_yaw_joint` / `FL_thigh_pitch_joint` / `FL_calf_pitch_joint`。プロファイルの
+/// `control.leg_joint_names` から起動時に 1 回だけ決める（[`set_joint_names`]）。
+/// 並び（FL, FR, RL, RR × hip, thigh, calf）は名前に依らず固定。
+pub fn joint_names() -> &'static [[&'static str; 3]; 4] {
+    SELECTED.get().unwrap_or(&JOINT_NAMES)
+}
+
+/// 脚関節名を決める。**プロセスで 1 回だけ**（いまの表と同じ名前なら何度でも通る）。
+///
+/// 表をプロセス全体で 1 つにしているのは、関節名で引く場所（ポーズ・軸表・WBC・
+/// 推定器・可動域）が十数か所に散っていて、どこかが古い表を見ると「片脚だけ
+/// 可動域の検査が黙って抜ける」になるから。違う名前で 2 回目を呼ぶとエラー。
+pub fn set_joint_names(names: [[String; 3]; 4]) -> Result<(), String> {
+    let current = joint_names();
+    let same = (0..4).all(|l| (0..3).all(|k| names[l][k] == current[l][k]));
+    if same {
+        return Ok(());
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for name in names.iter().flatten() {
+        if name.is_empty() || name == ARM_JOINT_NAME || !seen.insert(name.as_str()) {
+            return Err(format!("脚の関節名 {name:?} が空か、重複か、腕の名前と同じです"));
+        }
+    }
+    let leaked = names.map(|leg| leg.map(|s| &*Box::leak(s.into_boxed_str())));
+    SELECTED.set(leaked).map_err(|_| {
+        format!(
+            "脚の関節名はもう {:?} に決まっています（1 プロセスで 1 つの機体だけ）",
+            joint_names()
+        )
+    })
+}
+
 /// 腕（RC サーボ）の関節名。
 pub const ARM_JOINT_NAME: &str = "arm_pitch_joint";
 
 /// 関節名 → (脚スロット, 脚内 index)。腕や未知の名前には `None`。
+/// 名前は [`joint_names`]（プロファイルが選んだ表）で引く。
 pub fn lookup(joint_name: &str) -> Option<(LegSlot, usize)> {
+    let names = joint_names();
     for leg in LegSlot::ALL {
-        for (k, name) in JOINT_NAMES[leg.index()].iter().enumerate() {
+        for (k, name) in names[leg.index()].iter().enumerate() {
             if *name == joint_name {
                 return Some((leg, k));
             }

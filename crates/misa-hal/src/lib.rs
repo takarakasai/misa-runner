@@ -39,4 +39,6 @@ pub mod legs;
 pub mod sbus;
 
 pub use error::{Error, Result};
-pub use joint::{JointCommand, JointMode, JointState, LegSlot, JOINT_NAMES, LEG_JOINT_KINDS};
+pub use joint::{
+    joint_names, set_joint_names, JointCommand, JointMode, JointState, LegSlot, JOINT_NAMES, LEG_JOINT_KINDS,
+};

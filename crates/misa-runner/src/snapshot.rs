@@ -33,7 +33,7 @@ use misa_core::{
 };
 use misa_hal::joint::LegSlot;
 use misa_hal::imu::ImuSample;
-use misa_hal::joint::{JointState, JOINT_NAMES};
+use misa_hal::joint::{joint_names, JointState};
 use misa_hal::legs::JointStatus;
 
 use crate::config::{AppConfig, AuxRole};
@@ -80,7 +80,7 @@ impl AxisLayout {
 /// プロファイルから軸の並びを組む。
 pub fn axis_layout(cfg: &AppConfig) -> Result<AxisLayout, String> {
     let mut axes = Vec::with_capacity(AxisLayout::LEG_AXES + cfg.aux.len());
-    for (leg, names) in JOINT_NAMES.iter().enumerate() {
+    for (leg, names) in joint_names().iter().enumerate() {
         for (joint, name) in names.iter().enumerate() {
             axes.push(Axis {
                 name: (*name).into(),

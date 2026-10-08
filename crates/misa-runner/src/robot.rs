@@ -499,7 +499,7 @@ impl Robot {
             let (hip, thigh, calf) = sol.angles();
             let sg = self.signs[slot];
             for (k, v_ik) in [hip, thigh, calf].iter().enumerate() {
-                let jn = misa_hal::joint::JOINT_NAMES[slot][k];
+                let jn = misa_hal::joint::joint_names()[slot][k];
                 let v = v_ik * sg[k];
                 if let Some((lo, hi)) = self.limits.get(jn) {
                     if v < *lo - 1e-9 || v > *hi + 1e-9 {
@@ -589,7 +589,7 @@ impl Robot {
                 if !sol.is_reachable() {
                     rep.errors.push(format!(
                         "{} の{what}（{:+.3}, {:+.3}, {:+.3}）に IK が届きません",
-                        misa_hal::joint::JOINT_NAMES[slot][0].trim_end_matches("_hip_joint"),
+                        misa_hal::joint::LegSlot::ALL[slot].prefix(),
                         target.x, target.y, target.z
                     ));
                     continue;
@@ -597,7 +597,7 @@ impl Robot {
                 let (h, t, c) = sol.angles();
                 let s = self.signs[slot];
                 for (k, v_ik) in [h, t, c].iter().enumerate() {
-                    let jn = misa_hal::joint::JOINT_NAMES[slot][k];
+                    let jn = misa_hal::joint::joint_names()[slot][k];
                     let v = v_ik * s[k];
                     if let Some((lo, hi)) = self.limits.get(jn) {
                         if v < *lo - 1e-6 || v > *hi + 1e-6 {
@@ -621,7 +621,7 @@ impl Robot {
                     if err > 1e-3 {
                         rep.errors.push(format!(
                             "{} の膝の向きが gait.knee_pattern と矛盾しています（ポーズの calf {:+.3} rad、設定の向きで解くと {:+.3}）",
-                            misa_hal::joint::JOINT_NAMES[slot][0].trim_end_matches("_hip_joint"),
+                            misa_hal::joint::LegSlot::ALL[slot].prefix(),
                             q.legs[slot][2], back[2]
                         ));
                     }
@@ -1049,9 +1049,45 @@ fn set_joint(model: &Model<f64>, q: &mut [f64], name: &str, value: f64) {
     }
 }
 
+/// 脚の関節名を 3 者で突き合わせる: プロファイル（`control.leg_joint_names`）、
+/// プロセスの表（[`misa_hal::joint::joint_names`]）、モデルの脚の鎖（足先から辿った
+/// 3 関節、[`Robot::kin`]）。
+///
+/// **どれかがずれると、名前で引く所が黙って空振りする。** 可動域の表は名前で引く
+/// ので、見つからない関節は検査から抜け、`check` も `dump` も通ってしまう
+/// （hip ヨーの脚のモデルを従来の名前で読んだときに実際にそうなった、2026-11-29）。
+fn check_leg_joint_names(cfg: &AppConfig, robot: &Robot) -> Result<(), String> {
+    let want = cfg.control.leg_joint_names.resolve();
+    let table = misa_hal::joint::joint_names();
+    if (0..4).any(|l| (0..3).any(|k| want[l][k] != table[l][k])) {
+        return Err(format!(
+            "プロファイルの脚の関節名 {want:?} がプロセスの表 {table:?} と違います\
+             （misa_hal::joint::set_joint_names を呼ばずに読んだか、別の機体を読んだ）"
+        ));
+    }
+    let mut wrong = Vec::new();
+    for (slot, leg) in robot.kin.legs().iter().enumerate() {
+        let model = [&leg.hip_joint, &leg.thigh_joint, &leg.calf_joint];
+        for k in 0..3 {
+            if model[k] != table[slot][k] {
+                wrong.push(format!("{}（モデルの脚の鎖では {}）", table[slot][k], model[k]));
+            }
+        }
+    }
+    if !wrong.is_empty() {
+        return Err(format!(
+            "脚の関節名がモデルと合いません: {}。プロファイルの control.leg_joint_names を\
+             モデルの名前に合わせてください",
+            wrong.join(", ")
+        ));
+    }
+    Ok(())
+}
+
 /// アプリ設定からロボットを読む。
 pub fn load_from_config(cfg: &AppConfig) -> Result<Robot, String> {
     let robot = Robot::load(&cfg.control.model, &cfg.control.kinematics_pose)?;
+    check_leg_joint_names(cfg, &robot)?;
     // **基準姿勢が壊れていたら起動しない**（doc/reference_stance.md R5）。
     // 警告は出して通す。高さだけの既定の由来では何も言わない。
     let rep = robot.stance_report(&cfg.gait);
@@ -1368,6 +1404,18 @@ mod tests {
     /// 同梱モデルの絶対パス（`crates/misa-runner` から見たリポジトリルート）。
     fn shipped_model_path() -> String {
         format!("{}/../../models/testquad/testquad.misa", env!("CARGO_MANIFEST_DIR"))
+    }
+
+    /// プロファイルの関節名がプロセスの表と違えば読まない。表を決めずに読むと、
+    /// 名前で引く所（可動域・ポーズ・WBC）が黙って空振りする。
+    /// （表を書き換える試験は tests/leg_joint_names.rs、別プロセスで。）
+    #[test]
+    fn a_profile_whose_joint_names_the_table_does_not_hold_is_refused() {
+        let mut cfg = AppConfig::default();
+        cfg.control.model = shipped_model_path();
+        cfg.control.leg_joint_names.hip = "{leg}_hip_yaw_joint".into();
+        let e = load_from_config(&cfg).err().expect("通ってはいけない");
+        assert!(e.contains("プロセスの表"), "{e}");
     }
 
     /// **高さだけの由来では `stance_kinematics` は `kin_at_height` と 1 ビットも

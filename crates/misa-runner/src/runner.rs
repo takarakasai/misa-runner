@@ -262,7 +262,7 @@ impl Watch {
         let mut limits = [[(f64::NEG_INFINITY, f64::INFINITY); 3]; 4];
         for (leg_i, slot) in LegSlot::ALL.iter().enumerate() {
             for k in 0..3 {
-                if let Some(v) = model_limits.get(misa_hal::joint::JOINT_NAMES[leg_i][k]) {
+                if let Some(v) = model_limits.get(misa_hal::joint::joint_names()[leg_i][k]) {
                     limits[leg_i][k] = *v;
                 }
             }

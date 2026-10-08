@@ -186,6 +186,7 @@ impl AppConfig {
         if self.name.is_empty() {
             return Err("name が空です。ロボット名を書いてください".into());
         }
+        self.control.leg_joint_names.validate()?;
         for (name, hz) in [
             ("gait.imu_gyro_lpf_hz", self.gait.imu_gyro_lpf_hz),
             ("gait.estimator_velocity_lpf_hz", self.gait.estimator_velocity_lpf_hz),
@@ -1132,9 +1133,76 @@ impl GravityFeedforward {
     }
 }
 
+/// 脚の関節名の型（`control.leg_joint_names`）。`{leg}` が `FL` / `FR` / `RL` / `RR` に
+/// 置き換わる。既定は従来の `{leg}_hip_joint` / `{leg}_thigh_joint` / `{leg}_calf_joint`。
+///
+/// ```toml
+/// [control.leg_joint_names]   # hip ヨーの脚の例（URDF の名前のまま）
+/// hip = "{leg}_hip_yaw_joint"
+/// thigh = "{leg}_thigh_pitch_joint"
+/// calf = "{leg}_calf_pitch_joint"
+/// ```
+///
+/// 起動時に [`misa_hal::joint::set_joint_names`] へ渡り、プロセスの表になる。
+/// モデルの脚の鎖（足先から辿った 3 関節）とは
+/// [`crate::robot::load_from_config`] が突き合わせる — 違えば起動しない。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LegJointNames {
+    #[serde(default = "default_hip_joint_name")]
+    pub hip: String,
+    #[serde(default = "default_thigh_joint_name")]
+    pub thigh: String,
+    #[serde(default = "default_calf_joint_name")]
+    pub calf: String,
+}
+
+fn default_hip_joint_name() -> String {
+    "{leg}_hip_joint".into()
+}
+fn default_thigh_joint_name() -> String {
+    "{leg}_thigh_joint".into()
+}
+fn default_calf_joint_name() -> String {
+    "{leg}_calf_joint".into()
+}
+
+impl Default for LegJointNames {
+    fn default() -> Self {
+        Self { hip: default_hip_joint_name(), thigh: default_thigh_joint_name(), calf: default_calf_joint_name() }
+    }
+}
+
+impl LegJointNames {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// `[leg][kind]` の 12 個（FL, FR, RL, RR × hip, thigh, calf）。
+    pub fn resolve(&self) -> [[String; 3]; 4] {
+        misa_hal::joint::LegSlot::ALL.map(|leg| {
+            [&self.hip, &self.thigh, &self.calf].map(|t| t.replace("{leg}", leg.prefix()))
+        })
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        for (kind, t) in [("hip", &self.hip), ("thigh", &self.thigh), ("calf", &self.calf)] {
+            if !t.contains("{leg}") {
+                return Err(format!(
+                    "control.leg_joint_names.{kind} = {t:?} に {{leg}} がありません（FL / FR / RL / RR に置き換わる所）"
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// 制御ループ全体の設定。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ControlConfig {
+    /// 脚の関節名（[`LegJointNames`]）。省略時は従来の名前。
+    #[serde(default, skip_serializing_if = "LegJointNames::is_default")]
+    pub leg_joint_names: LegJointNames,
     /// 開ループの重力補償（[`GravityFeedforward`]）。既定 off。
     /// WBC が有効なあいだは WBC の解が優先され、こちらは使われない。
     #[serde(default)]
@@ -1290,6 +1358,7 @@ impl Default for ControlConfig {
             gravity_feedforward_scale: default_gravity_feedforward_scale(),
             gravity_feedforward_blend_s: default_gravity_feedforward_blend_s(),
             keys_deadman_ms: default_keys_deadman_ms(),
+            leg_joint_names: LegJointNames::default(),
         }
     }
 }
@@ -2261,6 +2330,37 @@ impl Default for PoseConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 関節名は省略すれば従来の表そのもの（既存のプロファイルは何も変わらない）。
+    #[test]
+    fn leg_joint_names_default_to_the_built_in_table() {
+        let r = LegJointNames::default().resolve();
+        for l in 0..4 {
+            for k in 0..3 {
+                assert_eq!(r[l][k], misa_hal::joint::JOINT_NAMES[l][k]);
+            }
+        }
+        // 書き出しにも出ない（`config` の出力が変わらない）。
+        assert!(!toml::to_string(&AppConfig::default()).unwrap().contains("leg_joint_names"));
+    }
+
+    /// hip ヨーの脚の URDF の名前を型で書ける。`{leg}` の無い型は弾く。
+    #[test]
+    fn leg_joint_names_come_from_a_template_per_kind() {
+        let cfg = AppConfig::from_toml(
+            "name = \"yawleg\"\n[control.leg_joint_names]\nhip = \"{leg}_hip_yaw_joint\"\n\
+             thigh = \"{leg}_thigh_pitch_joint\"\ncalf = \"{leg}_calf_pitch_joint\"\n\
+             [hardware]\nkind = \"ros2\"\nnode_name = \"n\"\nnamespace = \"/yawleg\"\n\
+             command_topic = \"/c\"\nstate_topic = \"/s\"\n",
+        )
+        .unwrap();
+        let r = cfg.control.leg_joint_names.resolve();
+        assert_eq!(r[0], ["FL_hip_yaw_joint", "FL_thigh_pitch_joint", "FL_calf_pitch_joint"]);
+        assert_eq!(r[3][2], "RR_calf_pitch_joint");
+        let mut bad = cfg.clone();
+        bad.control.leg_joint_names.calf = "calf_joint".into();
+        assert!(bad.validate().unwrap_err().contains("{leg}"));
+    }
 
     /// 接地の傾斜は**歩容ごとに持てる**。書いていない歩容は共通値に落ちる。
     ///

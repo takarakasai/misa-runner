@@ -260,6 +260,13 @@ pub fn viz_config(cli: &Cli) -> viz::VizConfig {
 /// unit や手元のスクリプトが使っているので当面は受け付ける。両方あれば
 /// `--robot` を採る。
 fn load_config(cli: &Cli) -> Result<AppConfig, String> {
+    let cfg = load_config_file(cli)?;
+    // 脚の関節名をプロセスの表へ。**モデル・軸表・ポーズを引く前に**決める。
+    misa_hal::joint::set_joint_names(cfg.control.leg_joint_names.resolve())?;
+    Ok(cfg)
+}
+
+fn load_config_file(cli: &Cli) -> Result<AppConfig, String> {
     let path = cli.str("robot").or_else(|| cli.str("config"));
     match path {
         Some(path) => {
